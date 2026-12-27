@@ -389,7 +389,7 @@ impl Settings {
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| Error::Settings(format!("cannot serialise settings: {e}")))?;
 
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         std::fs::write(&tmp, json.as_bytes()).map_err(|source| Error::Storage {
             path: tmp.clone(),
             source,
@@ -439,6 +439,17 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_audio_fields_are_ignored() {
+        let old: super::Settings = serde_json::from_str(
+            r#"{"recording":{"mp4_fps":30,"system_audio":true,"microphone_audio":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(old.recording.mp4_fps, 30);
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(!json.contains("audio"));
+    }
+
     #[test]
     fn clipboard_file_option_is_opt_in_and_persists() {
         let old: super::Settings =
@@ -565,7 +576,11 @@ mod tests {
         s.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path), s);
         // The temporary file must not survive a successful save.
-        assert!(!path.with_extension("json.tmp").exists());
+        assert!(
+            !path
+                .with_extension(format!("{}.tmp", std::process::id()))
+                .exists()
+        );
         let _ = std::fs::remove_file(&path);
     }
 

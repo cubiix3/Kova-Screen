@@ -62,7 +62,8 @@ pub enum RecorderCommand {
 
 /// Overlay geometry at 100% scaling.
 const WIDTH: i32 = 232;
-const HEIGHT: i32 = 40;
+const CONTROLS_HEIGHT: i32 = 40;
+const HEIGHT: i32 = 60;
 const MARGIN: i32 = 24;
 
 /// Hit regions, as x-offsets within the overlay.
@@ -607,7 +608,7 @@ fn draw(hdc: HDC, state: &RecorderState) {
                     left: x - 4,
                     top: 5,
                     right: x + BUTTON_W - 2,
-                    bottom: HEIGHT - 5,
+                    bottom: CONTROLS_HEIGHT - 5,
                 },
                 brush,
             );
@@ -630,7 +631,7 @@ fn draw(hdc: HDC, state: &RecorderState) {
 }
 
 fn button_at(x: i32, y: i32) -> u8 {
-    if !(5..HEIGHT - 5).contains(&y) {
+    if !(5..CONTROLS_HEIGHT - 5).contains(&y) {
         return 0;
     }
     if (PAUSE_X - 4..PAUSE_X + BUTTON_W - 2).contains(&x) {
@@ -647,7 +648,7 @@ fn text_at(hdc: HDC, text: &str, x: i32, width: i32) {
         left: x,
         top: 0,
         right: x + width,
-        bottom: HEIGHT,
+        bottom: CONTROLS_HEIGHT,
     };
     let mut buf: Vec<u16> = HSTRING::from(text).to_vec();
     // SAFETY: `buf` and `rect` are live locals for the duration of the call.
@@ -677,6 +678,12 @@ pub fn format_elapsed(elapsed: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_hit_regions_do_not_overlap_the_status_area() {
+        assert_eq!(button_at(STOP_X, CONTROLS_HEIGHT + 5), 0);
+        assert_eq!(button_at(PAUSE_X, CONTROLS_HEIGHT + 5), 0);
+    }
 
     #[test]
     fn mouse_messages_update_hover_and_dispatch_the_matching_button() {

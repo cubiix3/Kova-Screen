@@ -7,6 +7,37 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- HEX color readout in the screenshot magnifier, with C to copy the color.
+- Move and resize a recording region before confirming with Enter.
+- Pin screenshots from Recent Captures in a native floating reference window.
+
+### Fixed
+
+- Print Screen works when Windows' "Use the Print Screen key to open screen
+  capture" setting is enabled: the per-user setting is cleared when Kova Screen
+  registers the key, and a failure names the Windows setting instead of a
+  generic conflict.
+- Clipboard writes use an owned window so another thread cannot steal an open
+  clipboard and invalidate the operation.
+- Arrow-key selection corrections survive mouse release, and edge drags stay
+  within the desktop. The magnifier samples the correct pixel at screen edges.
+- Dark, Light and System themes apply to Settings and Recent Captures.
+- Settings fields have accessible names and retain keyboard focus after saving.
+- History actions wrap in narrow windows instead of squeezing out filenames.
+- Folder opens Explorer with the capture selected instead of only its folder.
+- Clipboard, Explorer and capture-folder actions run off the UI thread, so a
+  busy clipboard or slow folder cannot freeze Settings or Recent Captures.
+- The window hover highlight stops at the first match instead of enumerating
+  and reading every top-level window on each mouse move.
+- A region recording whose centre falls between mismatched displays records the
+  display with the largest overlap instead of failing.
+- A capture that loses a filename race retries the next free name.
+- Settings are written through a process-unique temporary file.
+- The hotkey thread blocks on messages instead of polling every 15 ms while the
+  app sits idle in the tray.
+
 ## [0.1.4] - 2026-09-22
 
 ### Added

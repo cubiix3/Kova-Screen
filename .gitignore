@@ -16,6 +16,7 @@ apps/kova-screen/target/
 # Packaging output
 /dist/
 /artifacts/
+/output/playwright/
 *.msi
 *.exe.sig
 

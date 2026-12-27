@@ -21,18 +21,23 @@
 //! callback.
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use kova_screen_core::{Error, Result};
 use windows::Win32::Foundation::{ERROR_HOTKEY_ALREADY_REGISTERED, HWND, LPARAM, WPARAM};
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,
+    RegQueryValueExW, RegSetValueExW,
+};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
     UnregisterHotKey,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage, WM_HOTKEY, WM_QUIT,
+    DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    TranslateMessage, WM_HOTKEY, WM_QUIT,
 };
+use windows_core::HSTRING;
 
 /// A parsed key combination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,7 +139,9 @@ fn virtual_key(name: &str) -> Option<u32> {
     }
 
     Some(match name {
-        "printscreen" | "prtsc" | "prtscr" | "print" | "snapshot" => vk::VK_SNAPSHOT.0 as u32,
+        "printscreen" | "prtsc" | "prtscr" | "print" | "snapshot" | "druck" | "drucken" => {
+            vk::VK_SNAPSHOT.0 as u32
+        }
         "insert" | "ins" => vk::VK_INSERT.0 as u32,
         "delete" | "del" => vk::VK_DELETE.0 as u32,
         "home" => vk::VK_HOME.0 as u32,
@@ -191,6 +198,80 @@ fn key_name(key: u32) -> Option<String> {
     )
 }
 
+/// Whether a hotkey is the bare Print Screen key (no real modifiers).
+///
+/// Windows' optional "Print Screen opens Snipping Tool" shortcut intercepts
+/// this one combination, but leaves Ctrl/Alt/Shift variants to applications.
+fn is_bare_printscreen(hotkey: Hotkey) -> bool {
+    hotkey.key == windows::Win32::UI::Input::KeyboardAndMouse::VK_SNAPSHOT.0 as u32
+        && (hotkey.modifiers.0 & !MOD_NOREPEAT.0) == 0
+}
+
+const KEYBOARD_KEY: &str = r"Control Panel\Keyboard";
+const PRINTSCREEN_SNIPPING_VALUE: &str = "PrintScreenKeyForSnippingEnabled";
+
+/// Turns off Windows 11's Print Screen snipping shortcut so the key is free
+/// for our own global hotkey.
+///
+/// This is the per-user `HKCU` preference behind Settings › Accessibility ›
+/// Keyboard › "Use the Print Screen key to open screen capture". Leaving it on
+/// makes Windows consume the key before any application hotkey sees it.
+fn release_printscreen_from_snipping() {
+    let subkey = HSTRING::from(KEYBOARD_KEY);
+    let mut key = windows::Win32::System::Registry::HKEY::default();
+    // SAFETY: `subkey` outlives the call and `key` is a live out-parameter.
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            &subkey,
+            Some(0),
+            KEY_READ | KEY_WRITE,
+            &mut key,
+        )
+    };
+    if opened.ok().is_err() {
+        return;
+    }
+
+    let name = HSTRING::from(PRINTSCREEN_SNIPPING_VALUE);
+    let mut value: u32 = 0;
+    let mut size = size_of::<u32>() as u32;
+    let mut kind = REG_VALUE_TYPE::default();
+    // SAFETY: `name` outlives the call; the output pointers address live locals
+    // sized exactly as reported in `size`.
+    let read = unsafe {
+        RegQueryValueExW(
+            key,
+            &name,
+            None,
+            Some(&mut kind),
+            Some(std::ptr::from_mut(&mut value).cast()),
+            Some(&mut size),
+        )
+    };
+    let already_disabled = read.ok().is_ok() && kind == REG_DWORD && value == 0;
+    if !already_disabled {
+        let bytes = 0u32.to_le_bytes();
+        // SAFETY: `name` and `bytes` outlive the call; the byte count matches
+        // the DWORD being written.
+        let written = unsafe { RegSetValueExW(key, &name, None, REG_DWORD, Some(&bytes)) };
+        if written.ok().is_ok() {
+            tracing::info!(
+                "disabled the Windows Print Screen snipping shortcut so the key can trigger Kova Screen"
+            );
+        } else {
+            tracing::warn!(
+                ?written,
+                "could not disable the Windows Print Screen snipping shortcut"
+            );
+        }
+    }
+    // SAFETY: closes a handle opened by RegOpenKeyExW exactly once.
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+}
+
 /// Why a binding could not be registered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotkeyFailure {
@@ -206,7 +287,7 @@ pub struct HotkeyFailure {
 
 /// Runs a message loop and dispatches global hotkeys.
 pub struct HotkeyManager {
-    stop: Arc<AtomicBool>,
+    thread_id: u32,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -242,10 +323,14 @@ impl HotkeyManager {
             }
         }
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = Arc::clone(&stop);
+        if parsed
+            .iter()
+            .any(|(_, _, hotkey)| is_bare_printscreen(*hotkey))
+        {
+            release_printscreen_from_snipping();
+        }
 
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<HotkeyFailure>>();
+        let (tx, rx) = std::sync::mpsc::channel::<(Vec<HotkeyFailure>, u32)>();
 
         let thread = std::thread::Builder::new()
             .name("kova-hotkeys".into())
@@ -266,12 +351,18 @@ impl HotkeyManager {
                         }
                         Err(err) => {
                             let taken = err.code() == ERROR_HOTKEY_ALREADY_REGISTERED.to_hresult();
+                            let reason = if taken && is_bare_printscreen(hotkey) {
+                                "Print Screen is assigned to Windows or another application. \
+                                 Turn off \"Use the Print Screen key to open screen capture\" \
+                                 in Windows Settings, or choose another key."
+                                    .to_string()
+                            } else if taken {
+                                format!("{binding} is already used by another application")
+                            } else {
+                                format!("{binding} could not be registered: {err}")
+                            };
                             thread_failures.push(HotkeyFailure {
-                                reason: if taken {
-                                    format!("{binding} is already used by another application")
-                                } else {
-                                    format!("{binding} could not be registered: {err}")
-                                },
+                                reason,
                                 action,
                                 binding,
                                 taken_by_another_app: taken,
@@ -280,33 +371,38 @@ impl HotkeyManager {
                     }
                 }
 
-                let _ = tx.send(thread_failures);
+                let mut probe = MSG::default();
+                // SAFETY: creates this thread's message queue before its id is
+                // handed to the stopper, so PostThreadMessageW cannot race it.
+                unsafe {
+                    let _ = PeekMessageW(&mut probe, None, 0, 0, PM_NOREMOVE);
+                }
+                // SAFETY: reads the id of this live thread.
+                let thread_id = unsafe { GetCurrentThreadId() };
+                let _ = tx.send((thread_failures, thread_id));
 
-                // Poll rather than block in GetMessage: the loop must also
-                // notice the stop flag, and PeekMessage with a short sleep costs
-                // no measurable CPU while keeping shutdown responsive.
-                while !thread_stop.load(Ordering::Relaxed) {
-                    let mut msg = MSG::default();
-                    // SAFETY: `msg` is a live local; PM_REMOVE dequeues.
-                    while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-                        if msg.message == WM_QUIT {
-                            thread_stop.store(true, Ordering::Relaxed);
-                            break;
-                        }
-                        if msg.message == WM_HOTKEY {
-                            let id = msg.wParam.0 as i32;
-                            if let Some(action) = registered.get(&id) {
-                                on_hotkey(action);
-                            }
-                            continue;
-                        }
-                        // SAFETY: `msg` was filled by PeekMessageW.
-                        unsafe {
-                            let _ = TranslateMessage(&msg);
-                            DispatchMessageW(&msg);
-                        }
+                // Blocking message loop: no idle wakeups. `stop` posts WM_QUIT
+                // to this thread, and GetMessageW returns 0 for it.
+                let mut msg = MSG::default();
+                loop {
+                    // SAFETY: `msg` is a live local; GetMessageW blocks until a
+                    // message arrives and returns 0 on WM_QUIT.
+                    let result = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+                    if result.0 <= 0 {
+                        break;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    if msg.message == WM_HOTKEY {
+                        let id = msg.wParam.0 as i32;
+                        if let Some(action) = registered.get(&id) {
+                            on_hotkey(action);
+                        }
+                        continue;
+                    }
+                    // SAFETY: `msg` was filled by GetMessageW.
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
                 }
 
                 for id in registered.keys() {
@@ -319,14 +415,14 @@ impl HotkeyManager {
             .map_err(|e| Error::Hotkey(format!("could not start the hotkey thread: {e}")))?;
 
         // Registration happens on the thread, so wait for its verdict.
-        let thread_failures = rx
+        let (thread_failures, thread_id) = rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .map_err(|_| Error::Hotkey("the hotkey thread did not start in time".into()))?;
         failures.extend(thread_failures);
 
         Ok((
             Self {
-                stop,
+                thread_id,
                 thread: Some(thread),
             },
             failures,
@@ -335,8 +431,15 @@ impl HotkeyManager {
 
     /// Unregisters every hotkey and stops the message loop.
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
+            let posted = {
+                // SAFETY: posts a quit message to the hotkey thread's own queue,
+                // which was created before `start` returned this manager.
+                unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) }
+            };
+            if let Err(err) = posted {
+                tracing::warn!(%err, "could not stop the hotkey thread");
+            }
             let _ = thread.join();
         }
     }
@@ -355,7 +458,8 @@ fn unused(_: WPARAM, _: LPARAM) {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU32;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     #[test]
     fn parses_the_documented_default_bindings() {
@@ -404,6 +508,37 @@ mod tests {
             Hotkey::parse(" Ctrl + Shift + R ").unwrap(),
             Hotkey::parse("Ctrl+Shift+R").unwrap()
         );
+        assert_eq!(
+            Hotkey::parse("Druck").unwrap(),
+            Hotkey::parse("PrintScreen").unwrap()
+        );
+    }
+
+    #[test]
+    fn only_the_bare_printscreen_key_needs_the_windows_snipping_shortcut_cleared() {
+        assert!(is_bare_printscreen(Hotkey::parse("PrintScreen").unwrap()));
+        assert!(is_bare_printscreen(Hotkey::parse("Druck").unwrap()));
+        assert!(!is_bare_printscreen(
+            Hotkey::parse("Ctrl+PrintScreen").unwrap()
+        ));
+        assert!(!is_bare_printscreen(
+            Hotkey::parse("Shift+PrintScreen").unwrap()
+        ));
+        assert!(!is_bare_printscreen(Hotkey::parse("Ctrl+Shift+R").unwrap()));
+    }
+
+    #[test]
+    fn bare_printscreen_registers_or_names_the_windows_shortcut() {
+        let bindings = vec![("print".to_string(), "PrintScreen".to_string())];
+        let (mut manager, failures) = HotkeyManager::start(&bindings, |_| {}).unwrap();
+        if let Some(failure) = failures.first() {
+            assert!(
+                failure.reason.contains("Print Screen"),
+                "an unhelpful Print Screen failure: {}",
+                failure.reason
+            );
+        }
+        manager.stop();
     }
 
     #[test]

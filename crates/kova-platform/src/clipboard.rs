@@ -34,7 +34,10 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Shell::DROPFILES;
-use windows_core::HSTRING;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+};
+use windows_core::{HSTRING, w};
 
 /// `CF_DIBV5`, which the `windows` crate exposes as a plain constant.
 const CF_DIBV5: u32 = 17;
@@ -49,15 +52,50 @@ const OPEN_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(2
 ///
 /// Leaving the clipboard open blocks every other application on the desktop, so
 /// this must be released on every path including a panic.
-struct ClipboardGuard;
+struct ClipboardGuard {
+    _owner: ClipboardWindow,
+}
+
+struct ClipboardWindow(HWND);
+
+impl Drop for ClipboardWindow {
+    fn drop(&mut self) {
+        // SAFETY: this thread created the message-only window; clipboard data is fully rendered.
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
 
 impl ClipboardGuard {
     fn open() -> Result<Self> {
+        // A NULL owner lets another NULL-owner thread open and close our clipboard.
+        // A unique HWND makes OpenClipboard exclusive even between worker threads.
+        // SAFETY: STATIC is a system class; HWND_MESSAGE keeps the owned window invisible.
+        let owner = ClipboardWindow(
+            unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    w!("Kova Screen Clipboard"),
+                    WINDOW_STYLE::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .map_err(|e| Error::Clipboard(format!("could not create the clipboard owner: {e}")))?,
+        );
         let mut last: Option<windows_core::Error> = None;
         for _ in 0..OPEN_ATTEMPTS {
-            // SAFETY: a null owner associates the clipboard with the current task.
-            match unsafe { OpenClipboard(Some(HWND::default())) } {
-                Ok(()) => return Ok(Self),
+            // SAFETY: the message-only owner stays alive until after CloseClipboard.
+            match unsafe { OpenClipboard(Some(owner.0)) } {
+                Ok(()) => return Ok(Self { _owner: owner }),
                 Err(err) => {
                     last = Some(err);
                     std::thread::sleep(OPEN_RETRY_DELAY);
@@ -333,15 +371,34 @@ fn build_dibv5(bitmap: &Bitmap) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
+pub(crate) static CLIPBOARD_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The system clipboard is a single global resource, so these tests cannot
-    /// run concurrently with each other: one would overwrite what another just
-    /// wrote, or hold the clipboard open while another tries to take it. The
-    /// production code is thread-safe (it retries a busy clipboard); it is the
-    /// *assertions* that need exclusivity.
-    static CLIPBOARD_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    #[test]
+    fn clipboard_owner_prevents_a_second_thread_from_closing_our_clipboard() {
+        use windows::Win32::System::DataExchange::GetOpenClipboardWindow;
+        let _serialised = CLIPBOARD_TEST_LOCK.lock();
+        let guard = ClipboardGuard::open().unwrap();
+        let other_opened = std::thread::spawn(|| {
+            // SAFETY: probes ownership without reading or changing clipboard content.
+            unsafe {
+                if OpenClipboard(None).is_ok() {
+                    let _ = CloseClipboard();
+                    true
+                } else {
+                    false
+                }
+            }
+        })
+        .join()
+        .unwrap();
+        assert!(!other_opened, "a second thread stole the open clipboard");
+        // SAFETY: queries ownership while the creating thread still holds the guard.
+        assert_eq!(unsafe { GetOpenClipboardWindow() }.unwrap(), guard._owner.0);
+    }
 
     fn sample(width: u32, height: u32) -> Bitmap {
         let mut data = Vec::new();

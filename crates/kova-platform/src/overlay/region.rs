@@ -29,11 +29,11 @@ use kova_screen_core::{Bitmap, Error, PixelFormat, Point, Rect, Result};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_OVER, AlphaBlend, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
-    CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreatePen, CreateSolidBrush,
-    DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
-    EndPaint, FillRect, GdiFlush, GetDC, HBRUSH, HDC, HGDIOBJ, InvalidateRect, PAINTSTRUCT,
-    PS_SOLID, Rectangle, ReleaseDC, SRCCOPY, SelectObject, SetBkMode, SetTextColor, StretchBlt,
-    TRANSPARENT,
+    COLORONCOLOR, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreatePen,
+    CreateSolidBrush, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
+    DrawTextW, EndPaint, FillRect, GdiFlush, GetDC, HBRUSH, HDC, HGDIOBJ, InvalidateRect,
+    PAINTSTRUCT, PS_SOLID, Rectangle, ReleaseDC, SRCCOPY, SelectObject, SetBkMode,
+    SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
@@ -51,6 +51,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::{HSTRING, PCWSTR};
 
 use crate::win32::{self, ModuleHandle};
+
+mod selection;
+use selection::{Adjustment, move_region, pixel_hex};
 
 /// The result of showing the overlay.
 #[derive(Debug, Clone)]
@@ -171,9 +174,9 @@ pub fn select_with_cursor(
 
 /// Picks a recording target without snapshotting the whole desktop.
 ///
-/// Drag a region, click a window, press Enter for the display under the
-/// pointer, or press Space to reuse `last_region`. `countdown_secs` holds the
-/// overlay on a number before it accepts a selection.
+/// Drag and adjust a region, then press Enter. A window click, Enter before
+/// dragging, or Space still selects a window, display, or `last_region` directly.
+/// `countdown_secs` holds the overlay before it accepts a selection.
 pub fn select_recording(
     last_region: Option<Rect>,
     countdown_secs: u32,
@@ -224,6 +227,10 @@ fn show_overlay(request: OverlayRequest) -> Result<Option<(PickOutcome, Bitmap, 
     state.live = request.live;
     state.magnifier = request.magnifier;
     state.countdown_left = request.countdown_secs;
+    state.displays = kova_capture::monitor::list()
+        .into_iter()
+        .map(|monitor| monitor.bounds.to_local(state.origin))
+        .collect();
     if let Some(cursor) = cursor_pos() {
         state.cursor = Point::new(cursor.x - desktop_rect.x, cursor.y - desktop_rect.y);
     }
@@ -386,6 +393,11 @@ struct OverlayState {
     anchor: Option<Point>,
     cursor: Point,
     dragging: bool,
+    adjusted: Option<Rect>,
+    adjustment: Option<Adjustment>,
+    keyboard_offset: Point,
+    color_feedback: Option<String>,
+    displays: Vec<Rect>,
     outcome: Option<PickOutcome>,
     last_region: Option<Rect>,
     /// Desktop shows through; no frozen snapshot.
@@ -411,6 +423,11 @@ impl OverlayState {
             anchor: None,
             cursor: Point::new(0, 0),
             dragging: false,
+            adjusted: None,
+            adjustment: None,
+            keyboard_offset: Point::new(0, 0),
+            color_feedback: None,
+            displays: Vec::new(),
             outcome: None,
             last_region: None,
             live: false,
@@ -422,9 +439,113 @@ impl OverlayState {
 
     /// The current selection in window-local coordinates.
     fn selection(&self) -> Option<Rect> {
+        if let Some(rect) = self.adjusted {
+            return Some(rect);
+        }
         let anchor = self.anchor?;
         let rect = Rect::from_corners(anchor, self.cursor);
         (!rect.is_empty()).then_some(rect)
+    }
+
+    fn begin_drag(&mut self, point: Point) {
+        self.keyboard_offset = Point::new(0, 0);
+        self.cursor = self.clamp_endpoint(point);
+        self.adjustment = self
+            .adjusted
+            .and_then(|rect| Adjustment::hit(rect, self.cursor));
+        if self.adjustment.is_none() {
+            self.adjusted = None;
+            self.anchor = Some(self.cursor);
+        }
+        self.dragging = true;
+        self.hover = None;
+    }
+
+    fn move_pointer(&mut self, point: Point) {
+        self.cursor = self.clamp_endpoint(Point::new(
+            point.x + self.keyboard_offset.x,
+            point.y + self.keyboard_offset.y,
+        ));
+        if let Some(adjustment) = self.adjustment {
+            self.adjusted = Some(adjustment.apply(self.cursor, self.viewport_w, self.viewport_h));
+        }
+    }
+
+    fn release_drag(&mut self, point: Point) -> bool {
+        self.move_pointer(point);
+        self.dragging = false;
+        self.adjustment = None;
+        self.keyboard_offset = Point::new(0, 0);
+        if self.live
+            && let Some(rect) = self.selection()
+            && rect.width >= MIN_SELECTION
+            && rect.height >= MIN_SELECTION
+        {
+            self.adjusted = Some(rect);
+            self.anchor = None;
+            return false;
+        }
+        self.outcome = classify_release(self.selection(), self.origin, self.cursor);
+        true
+    }
+
+    fn clamp_endpoint(&self, point: Point) -> Point {
+        // Rectangle endpoints may reach the exclusive right/bottom edge.
+        Point::new(
+            point.x.clamp(0, self.viewport_w),
+            point.y.clamp(0, self.viewport_h),
+        )
+    }
+
+    fn nudge_selection(&mut self, key: u16, fast: bool) {
+        if let Some(rect) = self.adjusted {
+            if !self.dragging {
+                let step = if fast { 10 } else { 1 };
+                let dx = if key == VK_LEFT.0 {
+                    -step
+                } else if key == VK_RIGHT.0 {
+                    step
+                } else {
+                    0
+                };
+                let dy = if key == VK_UP.0 {
+                    -step
+                } else if key == VK_DOWN.0 {
+                    step
+                } else {
+                    0
+                };
+                self.adjusted = Some(move_region(rect, dx, dy, self.viewport_w, self.viewport_h));
+            }
+        } else {
+            let next = nudge_point(
+                self.cursor,
+                key,
+                fast,
+                self.viewport_w + 1,
+                self.viewport_h + 1,
+            );
+            self.keyboard_offset.x += next.x - self.cursor.x;
+            self.keyboard_offset.y += next.y - self.cursor.y;
+            self.cursor = next;
+        }
+    }
+
+    fn display_bounds(&self) -> Rect {
+        let cursor = Point::new(
+            self.cursor.x.clamp(0, self.viewport_w.saturating_sub(1)),
+            self.cursor.y.clamp(0, self.viewport_h.saturating_sub(1)),
+        );
+        self.displays
+            .iter()
+            .copied()
+            .find(|bounds| bounds.contains(cursor))
+            .unwrap_or(Rect::new(
+                0,
+                0,
+                self.viewport_w as u32,
+                self.viewport_h as u32,
+            ))
     }
 }
 
@@ -594,21 +715,19 @@ unsafe extern "system" fn window_proc(
         }
         WM_LBUTTONDOWN if state.countdown_left == 0 => {
             let point = point_from_lparam(lparam);
-            state.anchor = Some(point);
-            state.cursor = point;
-            state.dragging = true;
-            state.hover = None;
+            state.begin_drag(point);
             // Capture keeps receiving moves if the pointer leaves the window,
             // which happens at the very edge of the virtual desktop.
             // SAFETY: `hwnd` is live.
             unsafe {
                 SetCapture(hwnd);
             }
+            invalidate(hwnd);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            state.cursor = point_from_lparam(lparam);
-            if !state.dragging && state.countdown_left == 0 {
+            state.move_pointer(point_from_lparam(lparam));
+            if !state.dragging && state.adjusted.is_none() && state.countdown_left == 0 {
                 let desktop = Point::new(
                     state.cursor.x + state.origin.x,
                     state.cursor.y + state.origin.y,
@@ -623,14 +742,16 @@ unsafe extern "system" fn window_proc(
         }
         WM_LBUTTONUP => {
             if state.dragging {
-                state.dragging = false;
-                state.cursor = point_from_lparam(lparam);
+                let completed = state.release_drag(point_from_lparam(lparam));
                 // SAFETY: balances SetCapture.
                 unsafe {
                     let _ = ReleaseCapture();
                 }
-                state.outcome = classify_release(state.selection(), state.origin, state.cursor);
-                finish(hwnd);
+                if completed {
+                    finish(hwnd);
+                } else {
+                    invalidate(hwnd);
+                }
             }
             LRESULT(0)
         }
@@ -690,6 +811,17 @@ fn handle_key(hwnd: HWND, state: &mut OverlayState, key: u16) {
     if state.countdown_left > 0 {
         return;
     }
+    if key == u16::from(b'C') && !state.live {
+        state.color_feedback = Some(match pixel_hex(&state.desktop, state.cursor) {
+            Some(hex) => match crate::clipboard::set_text(&hex) {
+                Ok(()) => format!("Copied {hex}. Keep selecting, or Esc to close."),
+                Err(_) => "Could not copy color. Press C to retry.".into(),
+            },
+            None => "Move the pointer onto the image to copy a color.".into(),
+        });
+        invalidate(hwnd);
+        return;
+    }
     if key == VK_SPACE.0 {
         if let Some(rect) = state.last_region.filter(|rect| !rect.is_empty()) {
             state.outcome = Some(PickOutcome::Region(rect));
@@ -698,6 +830,16 @@ fn handle_key(hwnd: HWND, state: &mut OverlayState, key: u16) {
         return;
     }
     if key == VK_RETURN.0 {
+        if let Some(rect) = state.adjusted {
+            state.outcome = Some(PickOutcome::Region(Rect::new(
+                rect.x + state.origin.x,
+                rect.y + state.origin.y,
+                rect.width,
+                rect.height,
+            )));
+            finish(hwnd);
+            return;
+        }
         let desktop = Point::new(
             state.cursor.x + state.origin.x,
             state.cursor.y + state.origin.y,
@@ -708,16 +850,10 @@ fn handle_key(hwnd: HWND, state: &mut OverlayState, key: u16) {
         }
         return;
     }
-    if state.dragging && is_arrow(key) {
+    if (state.dragging || state.adjusted.is_some()) && is_arrow(key) {
         // SAFETY: GetAsyncKeyState reads keyboard state and has no pointer inputs.
         let fast = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0;
-        state.cursor = nudge_point(
-            state.cursor,
-            key,
-            fast,
-            state.viewport_w.max(state.frozen.width),
-            state.viewport_h.max(state.frozen.height),
-        );
+        state.nudge_selection(key, fast);
         invalidate(hwnd);
     }
 }
@@ -886,11 +1022,30 @@ fn draw(hdc: HDC, state: &OverlayState) {
         stroke_selection(hdc, hover);
     }
 
-    if state.magnifier && selection.is_none() {
-        draw_hint(hdc, w, 8);
+    if state.magnifier {
+        let text = state.color_feedback.as_deref().unwrap_or(
+            "Drag a region · Click a window · Enter: display · Space: last region · C: copy color · Esc: cancel",
+        );
+        draw_hint(hdc, state.display_bounds(), text);
     }
     if state.magnifier {
-        draw_magnifier_from_dc(hdc, state.frozen.dc, state.cursor, 0, 0, w, h);
+        let panel = magnifier_panel(state.cursor, state.display_bounds(), true);
+        draw_magnifier_from_dc(
+            hdc,
+            state.frozen.dc,
+            state.cursor,
+            Point::new(0, 0),
+            Rect::new(0, 0, w as u32, h as u32),
+            panel,
+        );
+        let text = pixel_hex(&state.desktop, state.cursor)
+            .map(|hex| format!("{hex}   C: copy"))
+            .unwrap_or_else(|| "Outside image".into());
+        draw_label(
+            hdc,
+            Rect::new(panel.x, panel.y + MAGNIFIER, panel.width, READOUT_H as u32),
+            &text,
+        );
     }
 }
 
@@ -921,14 +1076,28 @@ fn paint_live(hdc: HDC, state: &OverlayState) {
     if let Some(sel) = state.selection() {
         stroke_selection(hdc, sel);
         draw_readout(hdc, sel, w, h);
+        if state.adjusted.is_some() {
+            for x in [sel.x, sel.x + sel.width as i32 / 2, sel.right() - 1] {
+                for y in [sel.y, sel.y + sel.height as i32 / 2, sel.bottom() - 1] {
+                    if x != sel.x + sel.width as i32 / 2 || y != sel.y + sel.height as i32 / 2 {
+                        stroke_selection(hdc, Rect::new(x - 3, y - 3, 7, 7));
+                    }
+                }
+            }
+        }
     } else if let Some(hover) = state.hover {
         stroke_selection(hdc, hover);
         draw_readout(hdc, hover, w, h);
-    } else {
-        draw_hint(hdc, w, 24);
     }
 
-    if state.magnifier {
+    let hint = if state.adjusted.is_some() {
+        "Drag inside to move · Drag edges to resize · Arrows: move · Shift: 10 px · Enter: record · Esc: cancel"
+    } else {
+        "Drag a region · Click a window · Enter: display · Space: last region · Esc: cancel"
+    };
+    draw_hint(hdc, state.display_bounds(), hint);
+
+    if state.magnifier && state.adjusted.is_none() {
         draw_magnifier_from_screen(hdc, state);
     }
 }
@@ -962,23 +1131,45 @@ fn draw_countdown(hdc: HDC, screen_w: i32, screen_h: i32, seconds: u32) {
     }
 }
 
-fn draw_hint(hdc: HDC, screen_w: i32, top: i32) {
-    let text = "Drag a region   ·   Click a window   ·   Enter this display   ·   Space repeats the last region";
+fn draw_hint(hdc: HDC, bounds: Rect, text: &str) {
+    let width = bounds.width.min(900);
+    let left = bounds.x + (bounds.width - width) as i32 / 2;
+    draw_label(
+        hdc,
+        Rect::new(left, bounds.y + 8, width, READOUT_H as u32),
+        text,
+    );
+}
+
+struct PaintObject(HGDIOBJ);
+
+impl Drop for PaintObject {
+    fn drop(&mut self) {
+        // SAFETY: the object is owned here and has been deselected before drop.
+        unsafe {
+            let _ = DeleteObject(self.0);
+        }
+    }
+}
+
+fn draw_label(hdc: HDC, bounds: Rect, text: &str) {
     let wide: Vec<u16> = HSTRING::from(text).to_vec();
-    let width = screen_w.min(760);
-    let left = ((screen_w - width) / 2).max(0);
     let mut rect = RECT {
-        left,
-        top,
-        right: left + width,
-        bottom: top + READOUT_H,
+        left: bounds.x,
+        top: bounds.y,
+        right: bounds.right(),
+        bottom: bounds.bottom(),
     };
     // SAFETY: brush and font are released before returning.
     unsafe {
         let brush: HBRUSH = CreateSolidBrush(COLORREF(theme::READOUT_BG));
+        let _brush = PaintObject(HGDIOBJ(brush.0));
         FillRect(hdc, &rect, brush);
-        let _ = DeleteObject(HGDIOBJ(brush.0));
+        if text.is_empty() {
+            return;
+        }
         let font = win32::ui_font(14);
+        let _font = PaintObject(HGDIOBJ(font.0));
         let previous = SelectObject(hdc, HGDIOBJ(font.0));
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, COLORREF(theme::READOUT_FG));
@@ -992,24 +1183,30 @@ fn draw_hint(hdc: HDC, screen_w: i32, top: i32) {
         if !previous.is_invalid() {
             SelectObject(hdc, previous);
         }
-        let _ = DeleteObject(HGDIOBJ(font.0));
     }
 }
 
 const MAGNIFIER: i32 = 128;
-const MAGNIFIER_SRC: i32 = 40;
+const MAGNIFIER_SRC: i32 = 32;
+const MAGNIFIER_SCALE: i32 = MAGNIFIER / MAGNIFIER_SRC;
 
-fn magnifier_origin(cursor: Point, screen_w: i32, screen_h: i32) -> (i32, i32) {
+fn magnifier_panel(cursor: Point, bounds: Rect, color: bool) -> Rect {
     const GAP: i32 = 28;
+    let height = MAGNIFIER + if color { READOUT_H } else { 0 };
     let mut x = cursor.x + GAP;
     let mut y = cursor.y + GAP;
-    if x + MAGNIFIER > screen_w {
+    if x + MAGNIFIER > bounds.right() {
         x = cursor.x - GAP - MAGNIFIER;
     }
-    if y + MAGNIFIER > screen_h {
-        y = cursor.y - GAP - MAGNIFIER;
+    if y + height > bounds.bottom() {
+        y = cursor.y - GAP - height;
     }
-    (x.max(0), y.max(0))
+    Rect::new(
+        x.clamp(bounds.x, (bounds.right() - MAGNIFIER).max(bounds.x)),
+        y.clamp(bounds.y, (bounds.bottom() - height).max(bounds.y)),
+        MAGNIFIER as u32,
+        height as u32,
+    )
 }
 
 /// Zooms a patch of `source`, whose origin is `(src_origin_x, src_origin_y)`
@@ -1018,52 +1215,80 @@ fn draw_magnifier_from_dc(
     hdc: HDC,
     source: HDC,
     cursor: Point,
-    src_origin_x: i32,
-    src_origin_y: i32,
-    screen_w: i32,
-    screen_h: i32,
+    source_origin: Point,
+    source_bounds: Rect,
+    panel: Rect,
 ) {
-    let (x, y) = magnifier_origin(cursor, screen_w, screen_h);
-    let src_x = cursor.x + src_origin_x - MAGNIFIER_SRC / 2;
-    let src_y = cursor.y + src_origin_y - MAGNIFIER_SRC / 2;
+    let src_x = cursor.x - MAGNIFIER_SRC / 2;
+    let src_y = cursor.y - MAGNIFIER_SRC / 2;
+    let area = Rect::new(src_x, src_y, MAGNIFIER_SRC as u32, MAGNIFIER_SRC as u32);
+    let image = Rect::new(panel.x, panel.y, MAGNIFIER as u32, MAGNIFIER as u32);
+    draw_label(hdc, image, "");
+    let Some(sample) = area.intersect(&source_bounds) else {
+        return;
+    };
     // SAFETY: both DCs belong to the caller and outlive this blit.
     unsafe {
+        let previous = SetStretchBltMode(hdc, COLORONCOLOR);
         let _ = StretchBlt(
             hdc,
-            x,
-            y,
-            MAGNIFIER,
-            MAGNIFIER,
+            panel.x + (sample.x - src_x) * MAGNIFIER_SCALE,
+            panel.y + (sample.y - src_y) * MAGNIFIER_SCALE,
+            sample.width as i32 * MAGNIFIER_SCALE,
+            sample.height as i32 * MAGNIFIER_SCALE,
             Some(source),
-            src_x,
-            src_y,
-            MAGNIFIER_SRC,
-            MAGNIFIER_SRC,
+            sample.x + source_origin.x,
+            sample.y + source_origin.y,
+            sample.width as i32,
+            sample.height as i32,
             SRCCOPY,
         );
+        if previous != 0 {
+            SetStretchBltMode(
+                hdc,
+                windows::Win32::Graphics::Gdi::STRETCH_BLT_MODE(previous),
+            );
+        }
     }
-    stroke_selection(hdc, Rect::new(x, y, MAGNIFIER as u32, MAGNIFIER as u32));
+    stroke_selection(hdc, image);
+    stroke_selection(
+        hdc,
+        Rect::new(
+            panel.x + MAGNIFIER / 2 - 1,
+            panel.y + MAGNIFIER / 2 - 1,
+            (MAGNIFIER_SCALE + 2) as u32,
+            (MAGNIFIER_SCALE + 2) as u32,
+        ),
+    );
+}
+
+struct ScreenDc(HDC);
+
+impl Drop for ScreenDc {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: this guard owns the screen DC returned by GetDC(None).
+            unsafe {
+                ReleaseDC(None, self.0);
+            }
+        }
+    }
 }
 
 fn draw_magnifier_from_screen(hdc: HDC, state: &OverlayState) {
-    // SAFETY: the screen DC is released on every path below.
-    let screen = unsafe { GetDC(None) };
-    if screen.is_invalid() {
+    // SAFETY: the guard releases the screen DC on every path.
+    let screen = ScreenDc(unsafe { GetDC(None) });
+    if screen.0.is_invalid() {
         return;
     }
     draw_magnifier_from_dc(
         hdc,
-        screen,
+        screen.0,
         state.cursor,
-        state.origin.x,
-        state.origin.y,
-        state.viewport_w,
-        state.viewport_h,
+        state.origin,
+        Rect::new(0, 0, state.viewport_w as u32, state.viewport_h as u32),
+        magnifier_panel(state.cursor, state.display_bounds(), false),
     );
-    // SAFETY: `screen` came from GetDC(None) in this function and is released once.
-    unsafe {
-        ReleaseDC(None, screen);
-    }
 }
 
 /// Alpha-blends black over `rect`.
@@ -1203,6 +1428,194 @@ mod tests {
     use super::*;
     use kova_screen_core::PixelFormat;
 
+    struct TestOverlay {
+        hwnd: HWND,
+        state: Box<OverlayState>,
+    }
+
+    impl TestOverlay {
+        fn new(live: bool) -> Self {
+            let mut state = Box::new(
+                OverlayState::new(Rect::new(-100, -50, 320, 240), desktop(320, 240)).unwrap(),
+            );
+            state.live = live;
+            let class = register_class().unwrap();
+            let module = ModuleHandle::current().unwrap();
+            // SAFETY: the boxed state outlives the hidden window and this test's messages.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW,
+                    PCWSTR(class.as_ptr()),
+                    windows_core::w!("Selector test"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    320,
+                    240,
+                    None,
+                    None,
+                    Some(module.handle().into()),
+                    Some(std::ptr::from_mut(state.as_mut()).cast()),
+                )
+            }
+            .unwrap();
+            Self { hwnd, state }
+        }
+
+        fn mouse(&mut self, message: u32, x: i32, y: i32) {
+            let point = LPARAM((((y as u16 as u32) << 16) | x as u16 as u32) as isize);
+            // SAFETY: this test owns the window; the message carries only coordinates.
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                    self.hwnd,
+                    message,
+                    None,
+                    Some(point),
+                );
+            }
+        }
+
+        fn key(&mut self, key: u16) {
+            // SAFETY: this test owns the window; the message carries a virtual-key code.
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                    self.hwnd,
+                    WM_KEYDOWN,
+                    Some(WPARAM(key as usize)),
+                    None,
+                );
+            }
+        }
+    }
+
+    impl Drop for TestOverlay {
+        fn drop(&mut self) {
+            use windows::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW, WM_QUIT};
+            // SAFETY: the state still lives here; consume only this window's thread-local quit message.
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+                let _ = PeekMessageW(&mut MSG::default(), None, WM_QUIT, WM_QUIT, PM_REMOVE);
+            }
+        }
+    }
+
+    #[test]
+    fn native_recording_messages_adjust_then_enter_confirms_in_desktop_pixels() {
+        let mut overlay = TestOverlay::new(true);
+        overlay.mouse(WM_LBUTTONDOWN, 20, 30);
+        overlay.mouse(WM_MOUSEMOVE, 80, 90);
+        overlay.mouse(WM_LBUTTONUP, 80, 90);
+        assert!(overlay.state.outcome.is_none());
+        overlay.mouse(WM_LBUTTONDOWN, 50, 60);
+        overlay.mouse(WM_LBUTTONUP, 60, 70);
+        overlay.key(VK_RETURN.0);
+        assert!(
+            matches!(overlay.state.outcome, Some(PickOutcome::Region(rect)) if rect == Rect::new(-70, -10, 60, 60))
+        );
+    }
+
+    #[test]
+    fn native_pending_selection_cancels_and_countdown_rejects_drags() {
+        for key_cancel in [false, true] {
+            let mut overlay = TestOverlay::new(true);
+            overlay.state.countdown_left = 1;
+            overlay.mouse(WM_LBUTTONDOWN, 20, 30);
+            overlay.mouse(WM_LBUTTONUP, 80, 90);
+            assert!(overlay.state.selection().is_none());
+            overlay.state.countdown_left = 0;
+            overlay.mouse(WM_LBUTTONDOWN, 20, 30);
+            overlay.mouse(WM_LBUTTONUP, 80, 90);
+            if key_cancel {
+                overlay.key(VK_ESCAPE.0);
+            } else {
+                overlay.mouse(WM_RBUTTONDOWN, 0, 0);
+            }
+            assert!(overlay.state.outcome.is_none());
+            assert!(
+                // SAFETY: IsWindow accepts a destroyed handle and checks its liveness.
+                !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(overlay.hwnd)) }
+                    .as_bool()
+            );
+        }
+    }
+
+    #[test]
+    fn native_color_copy_keeps_selector_open_and_publishes_the_frozen_pixel() {
+        use windows::Win32::System::DataExchange::{GetClipboardData, OpenClipboard};
+        use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+        use windows::Win32::System::Ole::CF_UNICODETEXT;
+        let _lock = crate::clipboard::CLIPBOARD_TEST_LOCK.lock();
+        let mut overlay = TestOverlay::new(false);
+        overlay.mouse(WM_MOUSEMOVE, 18, 52);
+        overlay.key(u16::from(b'C'));
+        assert_eq!(
+            overlay.state.color_feedback.as_deref(),
+            Some("Copied #5A3412. Keep selecting, or Esc to close.")
+        );
+        assert!(overlay.state.outcome.is_none());
+        // SAFETY: the live window belongs to this thread, and clipboard access is serialized above.
+        unsafe {
+            assert!(
+                windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(overlay.hwnd)).as_bool()
+            );
+            OpenClipboard(Some(overlay.hwnd)).unwrap();
+            let clipboard = TestClipboard;
+            let handle = GetClipboardData(CF_UNICODETEXT.0 as u32).unwrap();
+            let memory = windows::Win32::Foundation::HGLOBAL(handle.0);
+            let ptr = GlobalLock(memory).cast::<u16>();
+            assert!(!ptr.is_null());
+            let copied = std::slice::from_raw_parts(ptr, 8).to_vec();
+            let _ = GlobalUnlock(memory);
+            drop(clipboard);
+            assert_eq!(copied, "#5A3412\0".encode_utf16().collect::<Vec<_>>());
+        }
+    }
+
+    struct TestClipboard;
+
+    impl Drop for TestClipboard {
+        fn drop(&mut self) {
+            // SAFETY: constructed only after this thread successfully opens the clipboard.
+            unsafe {
+                let _ = windows::Win32::System::DataExchange::CloseClipboard();
+            }
+        }
+    }
+
+    #[test]
+    fn native_color_copy_reports_a_locked_clipboard_without_closing_the_selector() {
+        use std::sync::mpsc;
+        use windows::Win32::System::DataExchange::OpenClipboard;
+        let _lock = crate::clipboard::CLIPBOARD_TEST_LOCK.lock();
+        let mut overlay = TestOverlay::new(false);
+        let (holding_tx, holding_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let owner = TestOverlay::new(false);
+            // SAFETY: the owner window stays live until after this thread closes the clipboard.
+            let opened = unsafe { OpenClipboard(Some(owner.hwnd)) }.is_ok();
+            let guard = if opened { Some(TestClipboard) } else { None };
+            holding_tx.send(opened).unwrap();
+            if guard.is_some() {
+                let _ = release_rx.recv();
+            }
+        });
+        assert!(holding_rx.recv().unwrap());
+        overlay.key(u16::from(b'C'));
+        drop(release_tx);
+        holder.join().unwrap();
+        assert_eq!(
+            overlay.state.color_feedback.as_deref(),
+            Some("Could not copy color. Press C to retry.")
+        );
+        assert!(overlay.state.outcome.is_none());
+        assert!(
+            // SAFETY: IsWindow reads the liveness of this test's handle.
+            unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(overlay.hwnd)) }
+                .as_bool()
+        );
+    }
+
     fn desktop(width: u32, height: u32) -> Bitmap {
         let mut data = Vec::new();
         for y in 0..height {
@@ -1245,6 +1658,120 @@ mod tests {
         state.anchor = Some(Point::new(40, 40));
         state.cursor = Point::new(40, 40);
         assert_eq!(state.selection(), None);
+    }
+
+    #[test]
+    fn screenshots_finish_on_release_but_recordings_wait_for_confirmation() {
+        for live in [false, true] {
+            let mut state =
+                OverlayState::new(Rect::new(-100, -50, 100, 100), desktop(100, 100)).unwrap();
+            state.live = live;
+            state.begin_drag(Point::new(10, 20));
+            assert_eq!(state.release_drag(Point::new(60, 80)), !live);
+            if live {
+                assert_eq!(state.adjusted, Some(Rect::new(10, 20, 50, 60)));
+                assert!(state.outcome.is_none());
+                state.move_pointer(Point::new(99, 99));
+                assert_eq!(state.selection(), Some(Rect::new(10, 20, 50, 60)));
+            } else {
+                assert!(
+                    matches!(state.outcome, Some(PickOutcome::Region(rect)) if rect == Rect::new(-90, -30, 50, 60))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recording_drag_can_move_resize_and_replace_the_pending_region() {
+        let mut state = OverlayState::new(Rect::new(0, 0, 200, 150), desktop(200, 150)).unwrap();
+        state.live = true;
+        state.begin_drag(Point::new(20, 30));
+        assert!(!state.release_drag(Point::new(80, 90)));
+        state.begin_drag(Point::new(50, 60));
+        assert!(!state.release_drag(Point::new(60, 70)));
+        assert_eq!(state.adjusted, Some(Rect::new(30, 40, 60, 60)));
+        state.begin_drag(Point::new(90, 100));
+        assert!(!state.release_drag(Point::new(120, 120)));
+        assert_eq!(state.adjusted, Some(Rect::new(30, 40, 90, 80)));
+        state.begin_drag(Point::new(160, 10));
+        assert!(!state.release_drag(Point::new(190, 30)));
+        assert_eq!(state.adjusted, Some(Rect::new(160, 10, 30, 20)));
+    }
+
+    #[test]
+    fn dragging_outside_and_keyboard_nudges_keep_the_final_region_in_bounds() {
+        let mut state = OverlayState::new(Rect::new(0, 0, 100, 100), desktop(100, 100)).unwrap();
+        state.begin_drag(Point::new(10, 20));
+        state.move_pointer(Point::new(60, 70));
+        state.nudge_selection(VK_RIGHT.0, true);
+        assert!(state.release_drag(Point::new(60, 70)));
+        assert!(
+            matches!(state.outcome, Some(PickOutcome::Region(rect)) if rect == Rect::new(10, 20, 60, 50))
+        );
+        state.begin_drag(Point::new(10, 20));
+        assert!(state.release_drag(Point::new(130, -20)));
+        assert!(
+            matches!(state.outcome, Some(PickOutcome::Region(rect)) if rect == Rect::new(10, 0, 90, 20))
+        );
+    }
+
+    #[test]
+    fn keyboard_movement_of_a_pending_region_does_not_depend_on_pointer_position() {
+        let mut state = OverlayState::new(Rect::new(0, 0, 100, 100), desktop(100, 100)).unwrap();
+        state.live = true;
+        state.begin_drag(Point::new(20, 30));
+        state.release_drag(Point::new(60, 80));
+        state.move_pointer(Point::new(0, 0));
+        state.nudge_selection(VK_LEFT.0, true);
+        state.nudge_selection(VK_DOWN.0, false);
+        assert_eq!(state.adjusted, Some(Rect::new(10, 31, 40, 50)));
+    }
+
+    #[test]
+    fn magnifier_and_color_readout_stay_on_the_pointer_display() {
+        let bounds = Rect::new(1920, 300, 1280, 1024);
+        for cursor in [
+            Point::new(1920, 300),
+            Point::new(3199, 300),
+            Point::new(1920, 1323),
+            Point::new(3199, 1323),
+        ] {
+            let panel = magnifier_panel(cursor, bounds, true);
+            assert!(panel.x >= bounds.x && panel.y >= bounds.y);
+            assert!(panel.right() <= bounds.right() && panel.bottom() <= bounds.bottom());
+        }
+    }
+
+    #[test]
+    fn magnifier_preserves_the_sampled_pixel_at_all_bitmap_corners() {
+        use windows::Win32::Graphics::Gdi::GetPixel;
+        let bitmap = desktop(320, 240);
+        let source = FrozenDesktop::new(&bitmap).unwrap();
+        let output = FrozenDesktop::new(&bitmap).unwrap();
+        let bounds = Rect::new(0, 0, 320, 240);
+        for cursor in [
+            Point::new(0, 0),
+            Point::new(319, 0),
+            Point::new(0, 239),
+            Point::new(319, 239),
+        ] {
+            let panel = magnifier_panel(cursor, bounds, true);
+            draw_magnifier_from_dc(
+                output.dc,
+                source.dc,
+                cursor,
+                Point::new(0, 0),
+                bounds,
+                panel,
+            );
+            // SAFETY: both DCs are owned by this test; GetPixel synchronizes the blit.
+            unsafe {
+                assert_eq!(
+                    GetPixel(output.dc, panel.x + 65, panel.y + 65),
+                    GetPixel(source.dc, cursor.x, cursor.y)
+                );
+            }
+        }
     }
 
     #[test]

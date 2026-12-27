@@ -158,6 +158,9 @@ function row(root: HTMLElement, capture: Capture): HTMLElement {
       capture.local_exists ? action("Open", () => api.openCapture(capture.id)) : null,
       capture.local_exists ? action("Folder", () => api.revealCapture(capture.id)) : null,
       capture.local_exists && capture.kind === "screenshot"
+        ? action("Pin", () => api.pinCapture(capture.id))
+        : null,
+      capture.local_exists && capture.kind === "screenshot"
         ? action("Image", () =>
             api.copyCaptureImage(capture.id).then(() => toast("Image copied.")),
           )

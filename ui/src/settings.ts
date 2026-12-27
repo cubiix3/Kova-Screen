@@ -51,17 +51,15 @@ function queueSettingsWork(work: () => Promise<void>): Promise<void> {
   return settingsQueue;
 }
 
-export async function mountSettings(root: HTMLElement): Promise<void> {
-  try {
-    view = await api.getSettings();
-  } catch (error) {
-    render(root, h("div", { class: "empty" }, describeError(error)));
-    return;
-  }
+export async function mountSettings(root: HTMLElement, initialView: SettingsView): Promise<void> {
+  view = initialView;
   draw(root);
 }
 
 function draw(root: HTMLElement): void {
+  const focused = root.contains(document.activeElement) ? document.activeElement?.id : null;
+  const scrollTop = root.querySelector("main")?.scrollTop ?? 0;
+  document.documentElement.dataset.theme = view.settings.general.theme;
   const sidebar = h(
     "nav",
     { class: "sidebar" },
@@ -71,11 +69,12 @@ function draw(root: HTMLElement): void {
         "button",
         {
           class: "nav-item",
-          role: "tab",
-          "aria-selected": String(id === section),
+          id: `nav-${id}`,
+          "aria-current": id === section ? "page" : null,
           onClick: () => {
             section = id;
             draw(root);
+            root.querySelector("main")?.scrollTo(0, 0);
           },
         },
         label,
@@ -86,6 +85,8 @@ function draw(root: HTMLElement): void {
 
   const content = h("main", { class: "content" }, ...body(root));
   render(root, h("div", { class: "shell" }, sidebar, content));
+  if (focused) document.getElementById(focused)?.focus({ preventScroll: true });
+  content.scrollTop = scrollTop;
 }
 
 /** Persists a mutated settings object and refreshes the view. */
@@ -211,6 +212,7 @@ function body(root: HTMLElement): HTMLElement[] {
             void commit(root, (n) => { n.capture.delay_ms = v; }),
           ),
         ),
+        note("The magnifier shows the pixel color. Press C to copy its HEX value without closing the selector."),
         h("div", { style: "height:18px" }),
         h(
           "div",
@@ -293,7 +295,7 @@ function body(root: HTMLElement): HTMLElement[] {
           ),
         ),
         note(
-          "Drag a region, click a window, or press Enter for the display under the pointer. A recording stays on one display. Audio is not recorded.",
+          "Drag a region, then move or resize it and press Enter to record. Click a window to follow it, or press Enter before drawing to record the display under the pointer. A recording stays on one display.",
         ),
       ];
 

@@ -67,7 +67,12 @@ pub struct HotkeyFailureView {
 }
 
 #[tauri::command]
-pub fn get_settings(state: State<'_, Arc<AppState>>) -> CmdResult<SettingsView> {
+pub async fn get_settings(state: State<'_, Arc<AppState>>) -> CmdResult<SettingsView> {
+    let state = Arc::clone(state.inner());
+    blocking(move || settings_view(&state)).await
+}
+
+fn settings_view(state: &AppState) -> CmdResult<SettingsView> {
     let settings = state.settings();
     Ok(SettingsView {
         capture_dir: settings
@@ -112,6 +117,11 @@ pub fn save_settings(
 
     let previous = state.save_settings(settings.clone()).map_err(describe)?;
 
+    if previous.general.theme != settings.general.theme {
+        crate::windows::apply_theme(&app, settings.general.theme)
+            .map_err(|err| format!("Settings saved, but the theme could not be applied: {err}"))?;
+    }
+
     // Autostart is external state, so it is only touched when it changed.
     if previous.general.launch_with_windows != settings.general.launch_with_windows {
         match std::env::current_exe() {
@@ -139,7 +149,7 @@ pub fn save_settings(
         crate::hotkeys::reregister(&app, state.inner());
     }
 
-    get_settings(state)
+    settings_view(state.inner())
 }
 
 /// Bindings that name the same shortcut once the platform parser has
@@ -266,40 +276,66 @@ fn entry_of(state: &AppState, id: i64) -> CmdResult<Entry> {
 }
 
 #[tauri::command]
-pub fn open_capture(app: AppHandle, state: State<'_, Arc<AppState>>, id: i64) -> CmdResult<()> {
-    let entry = entry_of(&state, id)?;
-    if !entry.path.exists() {
-        return Err("That file no longer exists.".into());
-    }
-    app.opener()
-        .open_path(entry.path.to_string_lossy().to_string(), None::<&str>)
-        .map_err(|e| e.to_string())
+pub async fn open_capture(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    id: i64,
+) -> CmdResult<()> {
+    let state = Arc::clone(state.inner());
+    blocking(move || {
+        let entry = entry_of(&state, id)?;
+        if !entry.path.exists() {
+            return Err("That file no longer exists.".into());
+        }
+        app.opener()
+            .open_path(entry.path.to_string_lossy().to_string(), None::<&str>)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+/// Opens Explorer with the capture selected, not merely its folder.
+#[tauri::command]
+pub async fn reveal_capture(state: State<'_, Arc<AppState>>, id: i64) -> CmdResult<()> {
+    let state = Arc::clone(state.inner());
+    blocking(move || {
+        let entry = entry_of(&state, id)?;
+        reveal_in_explorer(&entry.path)
+    })
+    .await
+}
+
+fn reveal_in_explorer(path: &std::path::Path) -> CmdResult<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut command = std::process::Command::new("explorer.exe");
+    command.raw_arg(format!("/select,\"{}\"", path.to_string_lossy()));
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not open Explorer: {e}"))
 }
 
 #[tauri::command]
-pub fn reveal_capture(app: AppHandle, state: State<'_, Arc<AppState>>, id: i64) -> CmdResult<()> {
-    let entry = entry_of(&state, id)?;
-    let dir = entry
-        .path
-        .parent()
-        .ok_or_else(|| "That capture has no folder.".to_string())?;
-    app.opener()
-        .open_path(dir.to_string_lossy().to_string(), None::<&str>)
-        .map_err(|e| e.to_string())
+pub async fn open_capture_folder(app: AppHandle, state: State<'_, Arc<AppState>>) -> CmdResult<()> {
+    let state = Arc::clone(state.inner());
+    blocking(move || crate::windows::reveal_capture_folder(&app, &state).map_err(|e| e.to_string()))
+        .await
 }
 
 #[tauri::command]
-pub fn open_capture_folder(app: AppHandle, state: State<'_, Arc<AppState>>) -> CmdResult<()> {
-    crate::windows::reveal_capture_folder(&app, state.inner()).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn copy_capture_file(state: State<'_, Arc<AppState>>, id: i64) -> CmdResult<()> {
-    let entry = entry_of(&state, id)?;
-    if !entry.path.exists() {
-        return Err("That file no longer exists.".into());
-    }
-    kova_platform::clipboard::set_file(&entry.path).map_err(describe)
+pub async fn copy_capture_file(state: State<'_, Arc<AppState>>, id: i64) -> CmdResult<()> {
+    let state = Arc::clone(state.inner());
+    blocking(move || {
+        let entry = entry_of(&state, id)?;
+        if !entry.path.exists() {
+            return Err("That file no longer exists.".into());
+        }
+        kova_platform::clipboard::set_file(&entry.path).map_err(describe)
+    })
+    .await
 }
 
 /// Puts a saved screenshot on the clipboard as an image.
@@ -307,47 +343,70 @@ pub fn copy_capture_file(state: State<'_, Arc<AppState>>, id: i64) -> CmdResult<
 pub async fn copy_capture_image(state: State<'_, Arc<AppState>>, id: i64) -> CmdResult<()> {
     let state = Arc::clone(state.inner());
     blocking(move || {
-        let entry = entry_of(&state, id)?;
-        if entry.kind != kova_history::CaptureKind::Screenshot {
-            return Err("Copy the file for a GIF or a recording.".into());
-        }
-        if !entry.path.exists() {
-            return Err("That file no longer exists.".into());
-        }
-        let bitmap = kova_encode::still::decode_file(&entry.path).map_err(describe)?;
-        let png = kova_encode::still::encode_still(
-            &bitmap,
-            kova_screen_core::settings::ImageFormat::Png,
-            100,
-        )
-        .map_err(describe)?;
+        let (bitmap, png) = screenshot_image(&state, id)?;
         kova_platform::clipboard::set_image(&bitmap, &png).map_err(describe)
     })
     .await
 }
 
 #[tauri::command]
-pub fn copy_capture_path(state: State<'_, Arc<AppState>>, id: i64) -> CmdResult<()> {
-    let entry = entry_of(&state, id)?;
-    kova_platform::clipboard::set_text(&entry.path.to_string_lossy()).map_err(describe)
+pub async fn pin_capture(state: State<'_, Arc<AppState>>, id: i64) -> CmdResult<()> {
+    let state = Arc::clone(state.inner());
+    blocking(move || {
+        let (bitmap, png) = screenshot_image(&state, id)?;
+        kova_platform::pin::show(bitmap, png).map_err(describe)
+    })
+    .await
+}
+
+fn screenshot_image(state: &AppState, id: i64) -> CmdResult<(kova_screen_core::Bitmap, Vec<u8>)> {
+    let entry = entry_of(state, id)?;
+    if entry.kind != kova_history::CaptureKind::Screenshot {
+        return Err("Only screenshots can be pinned or copied as images. Copy the file for a GIF or a recording.".into());
+    }
+    if !entry.path.is_file() {
+        return Err("That file no longer exists.".into());
+    }
+    let bitmap = kova_encode::still::decode_file(&entry.path).map_err(describe)?;
+    let png = kova_encode::still::encode_still(
+        &bitmap,
+        kova_screen_core::settings::ImageFormat::Png,
+        100,
+    )
+    .map_err(describe)?;
+    Ok((bitmap, png))
 }
 
 #[tauri::command]
-pub fn copy_capture_url(state: State<'_, Arc<AppState>>, id: i64) -> CmdResult<()> {
-    let entry = entry_of(&state, id)?;
-    let settings = state.settings();
+pub async fn copy_capture_path(state: State<'_, Arc<AppState>>, id: i64) -> CmdResult<()> {
+    let state = Arc::clone(state.inner());
+    blocking(move || {
+        let entry = entry_of(&state, id)?;
+        kova_platform::clipboard::set_text(&entry.path.to_string_lossy()).map_err(describe)
+    })
+    .await
+}
 
-    let url = match settings.upload.url_kind {
-        kova_screen_core::settings::UrlKind::DirectImage => {
-            entry.direct_url.clone().or(entry.page_url.clone())
-        }
-        kova_screen_core::settings::UrlKind::PageUrl => {
-            entry.page_url.clone().or(entry.direct_url.clone())
-        }
-    }
-    .ok_or_else(|| "That capture has not been uploaded.".to_string())?;
+#[tauri::command]
+pub async fn copy_capture_url(state: State<'_, Arc<AppState>>, id: i64) -> CmdResult<()> {
+    let state = Arc::clone(state.inner());
+    blocking(move || {
+        let entry = entry_of(&state, id)?;
+        let settings = state.settings();
 
-    kova_platform::clipboard::set_text(&url).map_err(describe)
+        let url = match settings.upload.url_kind {
+            kova_screen_core::settings::UrlKind::DirectImage => {
+                entry.direct_url.clone().or(entry.page_url.clone())
+            }
+            kova_screen_core::settings::UrlKind::PageUrl => {
+                entry.page_url.clone().or(entry.direct_url.clone())
+            }
+        }
+        .ok_or_else(|| "That capture has not been uploaded.".to_string())?;
+
+        kova_platform::clipboard::set_text(&url).map_err(describe)
+    })
+    .await
 }
 
 /// Keeps network I/O off the UI event loop while the frontend awaits the result.
@@ -397,19 +456,23 @@ pub async fn delete_capture_file(state: State<'_, Arc<AppState>>, id: i64) -> Cm
 
 /// Forgets a capture whose local file is already gone.
 #[tauri::command]
-pub fn forget_capture(state: State<'_, Arc<AppState>>, id: i64) -> CmdResult<()> {
-    let entry = entry_of(&state, id)?;
-    if entry.path.exists() {
-        return Err("Delete the local file before forgetting this capture.".into());
-    }
-    if entry.upload_state == UploadState::Uploading {
-        return Err("Wait for the upload to finish before forgetting this capture.".into());
-    }
-    if let Some(history) = state.history() {
-        history.remove(id).map_err(describe)?;
-    }
-    state.notify_history_changed();
-    Ok(())
+pub async fn forget_capture(state: State<'_, Arc<AppState>>, id: i64) -> CmdResult<()> {
+    let state = Arc::clone(state.inner());
+    blocking(move || {
+        let entry = entry_of(&state, id)?;
+        if entry.path.exists() {
+            return Err("Delete the local file before forgetting this capture.".into());
+        }
+        if entry.upload_state == UploadState::Uploading {
+            return Err("Wait for the upload to finish before forgetting this capture.".into());
+        }
+        if let Some(history) = state.history() {
+            history.remove(id).map_err(describe)?;
+        }
+        state.notify_history_changed();
+        Ok(())
+    })
+    .await
 }
 
 /// Opens the project's release page. The address is fixed so this cannot be
@@ -471,22 +534,26 @@ pub async fn prune_missing(state: State<'_, Arc<AppState>>) -> CmdResult<u32> {
 
 /// Sets the capture directory after checking it is usable.
 #[tauri::command]
-pub fn set_capture_dir(state: State<'_, Arc<AppState>>, dir: String) -> CmdResult<String> {
-    let path = PathBuf::from(dir.trim());
-    if path.as_os_str().is_empty() {
-        return Err("Choose a folder for your captures.".into());
-    }
-    if !path.is_absolute() {
-        return Err("The capture folder must be an absolute path.".into());
-    }
-    // Fail here rather than at the moment of the user next screenshot.
-    kova_screen_core::paths::ensure_dir(&path).map_err(describe)?;
+pub async fn set_capture_dir(state: State<'_, Arc<AppState>>, dir: String) -> CmdResult<String> {
+    let state = Arc::clone(state.inner());
+    blocking(move || {
+        let path = PathBuf::from(dir.trim());
+        if path.as_os_str().is_empty() {
+            return Err("Choose a folder for your captures.".into());
+        }
+        if !path.is_absolute() {
+            return Err("The capture folder must be an absolute path.".into());
+        }
+        // Fail here rather than at the moment of the user next screenshot.
+        kova_screen_core::paths::ensure_dir(&path).map_err(describe)?;
 
-    state
-        .update_settings(|settings| settings.storage.capture_dir = Some(path.clone()))
-        .map_err(describe)?;
+        state
+            .update_settings(|settings| settings.storage.capture_dir = Some(path.clone()))
+            .map_err(describe)?;
 
-    Ok(path.to_string_lossy().to_string())
+        Ok(path.to_string_lossy().to_string())
+    })
+    .await
 }
 
 /// Triggers a capture from the UI, using the same path as the tray and hotkeys.
@@ -544,6 +611,7 @@ pub fn handlers() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sy
         open_capture_folder,
         copy_capture_file,
         copy_capture_image,
+        pin_capture,
         copy_capture_path,
         copy_capture_url,
         upload_capture,
@@ -562,6 +630,85 @@ pub fn handlers() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sy
 mod tests {
     use super::*;
     use kova_screen_core::settings::HotkeySettings;
+
+    #[test]
+    fn screenshot_image_rejects_unknown_history_ids() {
+        let state = AppState::for_test(Settings::default());
+        for id in [-1, 0, 1, i64::MAX] {
+            assert_eq!(
+                screenshot_image(&state, id).unwrap_err(),
+                "That capture is no longer in the history."
+            );
+        }
+    }
+
+    #[test]
+    fn screenshot_image_rejects_recordings_and_missing_files_without_a_desktop() {
+        let state = AppState::for_test(Settings::default());
+        let history = state.history().unwrap();
+        for kind in [
+            kova_history::CaptureKind::Gif,
+            kova_history::CaptureKind::Video,
+            kova_history::CaptureKind::Screenshot,
+        ] {
+            let id = history
+                .insert(&kova_history::NewEntry {
+                    path: std::env::temp_dir()
+                        .join(format!("kova-pin-missing-{}-{kind:?}", std::process::id())),
+                    kind,
+                    size_bytes: 0,
+                    width: 2,
+                    height: 2,
+                })
+                .unwrap();
+            let error = screenshot_image(&state, id).unwrap_err();
+            if kind == kova_history::CaptureKind::Screenshot {
+                assert_eq!(error, "That file no longer exists.");
+            } else {
+                assert!(error.contains("Only screenshots"));
+            }
+        }
+    }
+
+    #[test]
+    fn screenshot_image_decodes_history_file_and_rejects_corruption() {
+        let state = AppState::for_test(Settings::default());
+        let path = std::env::temp_dir().join(format!("kova-pin-image-{}.png", std::process::id()));
+        let pixels = vec![24, 48, 96, 255, 128, 64, 32, 255];
+        let bitmap = kova_screen_core::Bitmap::from_raw(
+            2,
+            1,
+            kova_screen_core::PixelFormat::Bgra8,
+            pixels.clone(),
+        )
+        .unwrap();
+        let encoded = kova_encode::still::encode_still(
+            &bitmap,
+            kova_screen_core::settings::ImageFormat::Png,
+            100,
+        )
+        .unwrap();
+        std::fs::write(&path, &encoded).unwrap();
+        let id = state
+            .history()
+            .unwrap()
+            .insert(&kova_history::NewEntry {
+                path: path.clone(),
+                kind: kova_history::CaptureKind::Screenshot,
+                size_bytes: encoded.len() as u64,
+                width: 2,
+                height: 1,
+            })
+            .unwrap();
+        let decoded = screenshot_image(&state, id);
+        std::fs::write(&path, b"broken image").unwrap();
+        let corrupt = screenshot_image(&state, id);
+        std::fs::remove_file(&path).unwrap();
+        let (decoded, clipboard_png) = decoded.unwrap();
+        assert_eq!(decoded.data(), pixels);
+        assert_eq!(clipboard_png, encoded);
+        assert!(corrupt.unwrap_err().contains("could not decode the image"));
+    }
 
     #[test]
     fn no_command_returns_the_user_key() {
