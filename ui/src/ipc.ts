@@ -140,6 +140,7 @@ export const api = {
   openCaptureFolder: () => invoke<void>("open_capture_folder"),
   copyCaptureFile: (id: number) => invoke<void>("copy_capture_file", { id }),
   copyCaptureImage: (id: number) => invoke<void>("copy_capture_image", { id }),
+  pinCapture: (id: number) => invoke<void>("pin_capture", { id }),
   openReleases: () => invoke<void>("open_releases"),
   copyCapturePath: (id: number) => invoke<void>("copy_capture_path", { id }),
   copyCaptureUrl: (id: number) => invoke<void>("copy_capture_url", { id }),

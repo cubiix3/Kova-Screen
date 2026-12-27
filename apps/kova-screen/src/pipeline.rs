@@ -275,32 +275,44 @@ pub fn save_capture(settings: &Settings, data: &[u8], extension: &str) -> Result
     paths::ensure_dir(&dir)?;
 
     let stem = filename::expand_template(&settings.storage.filename_template, now());
-    let path =
-        filename::unique_path(&dir, &stem, extension, 999).ok_or_else(|| Error::Storage {
-            path: dir.join(format!("{stem}.{extension}")),
-            source: std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "every candidate filename is taken",
-            ),
-        })?;
+    for _ in 0..16 {
+        let path =
+            filename::unique_path(&dir, &stem, extension, 999).ok_or_else(|| Error::Storage {
+                path: dir.join(format!("{stem}.{extension}")),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "every candidate filename is taken",
+                ),
+            })?;
 
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .map_err(|source| Error::Storage {
-            path: path.clone(),
-            source,
-        })?;
-    if let Err(source) = file.write_all(data).and_then(|()| file.flush()) {
-        // A full disk would otherwise leave a truncated image that looks like
-        // a capture in the folder but will not open.
-        drop(file);
-        let _ = std::fs::remove_file(&path);
-        return Err(Error::Storage { path, source });
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => file,
+            // Another writer won the name between our check and create. Pick
+            // the next free candidate instead of failing the capture.
+            Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(source) => return Err(Error::Storage { path, source }),
+        };
+        if let Err(source) = file.write_all(data).and_then(|()| file.flush()) {
+            // A full disk would otherwise leave a truncated image that looks like
+            // a capture in the folder but will not open.
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(Error::Storage { path, source });
+        }
+        return Ok(path);
     }
 
-    Ok(path)
+    Err(Error::Storage {
+        path: dir.join(format!("{stem}.{extension}")),
+        source: std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "every candidate filename is taken",
+        ),
+    })
 }
 
 /// Reserves a collision-free path for a recording, which is written in place.

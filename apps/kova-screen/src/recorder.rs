@@ -94,6 +94,7 @@ struct RecordingClock {
     started: std::time::Instant,
     paused_at: Option<std::time::Instant>,
     paused_for: Duration,
+    max_duration: Option<Duration>,
 }
 
 impl RecordingClock {
@@ -102,6 +103,7 @@ impl RecordingClock {
             started: std::time::Instant::now(),
             paused_at: None,
             paused_for: Duration::ZERO,
+            max_duration: None,
         }
     }
 
@@ -114,9 +116,13 @@ impl RecordingClock {
             .unwrap_or(now)
             .saturating_duration_since(self.started)
             .saturating_sub(self.paused_for)
+            .min(self.max_duration.unwrap_or(Duration::MAX))
     }
 
     fn set_paused(&mut self, paused: bool, now: std::time::Instant) {
+        if paused == self.paused_at.is_some() {
+            return;
+        }
         if paused {
             self.paused_at.get_or_insert(now);
         } else if let Some(start) = self.paused_at.take() {
@@ -194,8 +200,15 @@ impl RecorderHandle {
         };
 
         let encoder = Arc::new(parking_lot::Mutex::new(Some(encoder)));
-        let paused = Arc::new(AtomicBool::new(false));
-        let clock = Arc::new(parking_lot::Mutex::new(RecordingClock::new()));
+        let paused = Arc::new(AtomicBool::new(true));
+        let mut clock = RecordingClock::new();
+        let max_duration = (settings.recording.max_duration_secs > 0)
+            .then(|| Duration::from_secs(settings.recording.max_duration_secs as u64));
+        clock.max_duration = max_duration;
+        // The timeline starts when the overlay is visible, not while the capture
+        // session is still warming up.
+        clock.set_paused(true, clock.started);
+        let clock = Arc::new(parking_lot::Mutex::new(clock));
 
         let sink = RecordingSink {
             encoder: Arc::clone(&encoder),
@@ -203,9 +216,6 @@ impl RecorderHandle {
             clock: Arc::clone(&clock),
             budget_reached: false,
         };
-
-        let max_duration = (settings.recording.max_duration_secs > 0)
-            .then(|| Duration::from_secs(settings.recording.max_duration_secs as u64));
 
         let mut session = CaptureSession::start(
             SessionOptions {
@@ -245,6 +255,8 @@ impl RecorderHandle {
             drop(encoder.lock().take());
             let _ = std::fs::remove_file(&path);
         })?;
+        clock.lock().set_paused(false, std::time::Instant::now());
+        paused.store(false, Ordering::Relaxed);
 
         Ok(Self {
             session,
@@ -304,12 +316,13 @@ impl RecorderHandle {
             self.set_paused(now);
         }
 
-        state.take_stop_request() || !self.session.is_running()
+        state.take_stop_request() || !self.is_running()
     }
 
     /// Stops the recording and finalises the file.
     pub fn stop(mut self) -> Result<RecordingSummary> {
         self.finished = true;
+        self.set_paused(true);
 
         // Read this before the overlay thread exits and drops the flag.
         let overlay_excluded = self.overlay.state().is_excluded_from_capture();
@@ -385,6 +398,7 @@ impl Drop for RecorderHandle {
         }
         // A dropped recording must still close its file, or the mp4 has no moov
         // atom and will not play.
+        self.set_paused(true);
         let _ = self.session.stop();
         self.overlay.close();
         if let Some(encoder) = self.encoder.lock().take() {
@@ -422,18 +436,14 @@ impl RecordingTarget {
         match self {
             RecordingTarget::Region(rect) => {
                 let rect = kova_capture::monitor::clamp_to_desktop(rect)?;
-                let centre = kova_screen_core::Point::new(
-                    rect.x + rect.width as i32 / 2,
-                    rect.y + rect.height as i32 / 2,
-                );
-                let monitor = kova_capture::monitor::from_point(centre)
+                let monitors = kova_capture::monitor::list();
+                let bounds: Vec<Rect> = monitors.iter().map(|monitor| monitor.bounds).collect();
+                // Clip to the monitor with the largest overlap: a selection can
+                // span displays, or its centre can land in the gap between
+                // mismatched monitors, and only one display can be recorded.
+                let (index, on_monitor) = pick_monitor_index(rect, &bounds)
                     .ok_or_else(|| Error::Capture("that area is not on any display".into()))?;
-
-                // Clip to the monitor: a selection spanning two displays can
-                // only be recorded from the one that holds most of it.
-                let on_monitor = rect
-                    .intersect(&monitor.bounds)
-                    .ok_or_else(|| Error::Capture("that area is not on any display".into()))?;
+                let monitor = &monitors[index];
                 let local = on_monitor.to_local(kova_screen_core::Point::new(
                     monitor.bounds.x,
                     monitor.bounds.y,
@@ -454,6 +464,22 @@ impl RecordingTarget {
             }
         }
     }
+}
+
+/// The monitor with the largest overlap with `rect`, plus that overlap.
+///
+/// Ties prefer the later monitor in enumeration order.
+fn pick_monitor_index(rect: Rect, bounds: &[Rect]) -> Option<(usize, Rect)> {
+    bounds
+        .iter()
+        .enumerate()
+        .filter_map(|(index, bounds)| {
+            let overlap = rect.intersect(bounds)?;
+            let area = u64::from(overlap.width) * u64::from(overlap.height);
+            Some((area, index, overlap))
+        })
+        .max_by_key(|(area, _, _)| *area)
+        .map(|(_, index, overlap)| (index, overlap))
 }
 
 /// The encoder behind a recording.
@@ -509,6 +535,20 @@ impl FrameSink for RecordingSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_region_spanning_monitors_picks_the_one_with_the_largest_overlap() {
+        let left = Rect::new(0, 0, 1000, 600);
+        let right = Rect::new(1400, 0, 1000, 600);
+        let bounds = [left, right];
+        // The centre lies in the gap, but most of the region is on the right.
+        let rect = Rect::new(800, 0, 900, 600);
+        let (index, overlap) = pick_monitor_index(rect, &bounds).unwrap();
+        assert_eq!(index, 1);
+        assert_eq!(overlap, Rect::new(1400, 0, 300, 600));
+
+        assert!(pick_monitor_index(Rect::new(1000, 0, 400, 600), &bounds).is_none());
+    }
 
     #[test]
     fn recording_clock_excludes_repeated_and_unfinished_pauses() {

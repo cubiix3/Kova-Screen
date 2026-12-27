@@ -13,6 +13,7 @@ pub mod clipboard;
 pub mod credentials;
 pub mod hotkeys;
 pub mod overlay;
+pub mod pin;
 pub mod sound;
 mod win32;
 

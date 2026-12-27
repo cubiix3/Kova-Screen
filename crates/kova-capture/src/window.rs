@@ -1,7 +1,7 @@
 //! Top-level window enumeration and geometry.
 
 use kova_screen_core::{Error, Rect, Result};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, TRUE};
+use windows::Win32::Foundation::{FALSE, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
@@ -203,11 +203,55 @@ pub fn foreground() -> Option<WindowInfo> {
 
 /// The topmost capturable window containing `point`.
 ///
-/// Used by the window picker to resolve what is under the cursor. Walks the
-/// z-ordered list from `list()` and takes the first hit, so an overlapping
-/// window in front wins.
+/// Used by the window picker and the selector's hover highlight to resolve what
+/// is under the cursor. Walks the z-ordered list and stops at the first hit, so
+/// a pointer over a foreground window costs a handful of Win32 calls instead of
+/// enumerating every window on the desktop. Building a full [`WindowInfo`] list
+/// here ran on every mouse move in the overlay.
 pub fn from_point(point: kova_screen_core::Point) -> Option<WindowInfo> {
-    list().into_iter().find(|w| w.bounds.contains(point))
+    struct Search {
+        point: kova_screen_core::Point,
+        found: Option<WindowInfo>,
+    }
+
+    unsafe extern "system" fn find_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` is the &mut Search passed to EnumWindows, alive
+        // for the duration of the synchronous call.
+        let search = unsafe { &mut *(lparam.0 as *mut Search) };
+        if !is_capturable(hwnd) {
+            return TRUE;
+        }
+        let Ok(bounds) = frame_bounds(hwnd) else {
+            return TRUE;
+        };
+        if bounds.is_empty() || !bounds.contains(search.point) {
+            return TRUE;
+        }
+        let Some(title) = title_of(hwnd) else {
+            return TRUE;
+        };
+        if title.trim().is_empty() {
+            return TRUE;
+        }
+        let mut process_id = 0u32;
+        // SAFETY: `hwnd` was just accepted by the OS and the out-pointer is a
+        // live local.
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id)) };
+        search.found = Some(WindowInfo {
+            id: WindowId(hwnd.0 as isize),
+            title,
+            bounds,
+            process_id,
+        });
+        FALSE
+    }
+
+    let mut search = Search { point, found: None };
+    let ptr = &mut search as *mut Search;
+    // SAFETY: the callback signature matches and `ptr` outlives this
+    // synchronous enumeration.
+    let _ = unsafe { EnumWindows(Some(find_proc), LPARAM(ptr as isize)) };
+    search.found
 }
 
 #[cfg(test)]

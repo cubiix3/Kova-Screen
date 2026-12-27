@@ -64,6 +64,13 @@ Tests that touch a single global resource — the clipboard, the `Run` registry
 key — serialise on a module-level mutex. Add yours to it rather than hoping the
 scheduler is kind.
 
+Frontend interaction regressions run in a browser at
+`http://localhost:5173/tests/ui.html` after `npm run dev` in `ui/`. This page uses
+Tauri's mock IPC with synthetic settings and captures; it never changes user
+data. The page title reports PASS or FAIL, and `window.kovaUiTests.results`
+contains individual results. Check at 560, 700 and 960 pixels wide, with light
+and dark browser color preferences. `npm run lint` type-checks these tests too.
+
 ## Code
 
 Rust is the default. Reach for the frontend only for the settings and history

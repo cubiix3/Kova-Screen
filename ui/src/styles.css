@@ -8,6 +8,7 @@
  */
 
 :root {
+  color-scheme: dark;
   /* Shared Kova palette. */
   --canvas: #101214;
   --surface: #1b1e22;
@@ -30,6 +31,44 @@
 
   /* Motion is short enough to feel immediate rather than animated. */
   --transition: 110ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --canvas: #f5f7f9;
+  --surface: #edf0f3;
+  --raised: #ffffff;
+  --hover: #e1e6eb;
+  --pressed: #d2dae2;
+  --stroke: #b8c2cc;
+  --divider: #d8dfe6;
+  --text: #18212a;
+  --secondary: #394959;
+  --muted: #526476;
+  --disabled: #71808f;
+  --accent: #006a91;
+  --selected: #d7edf7;
+  --danger: #a42b34;
+}
+
+@media (prefers-color-scheme: light) {
+  :root[data-theme="system"] {
+    color-scheme: light;
+    --canvas: #f5f7f9;
+    --surface: #edf0f3;
+    --raised: #ffffff;
+    --hover: #e1e6eb;
+    --pressed: #d2dae2;
+    --stroke: #b8c2cc;
+    --divider: #d8dfe6;
+    --text: #18212a;
+    --secondary: #394959;
+    --muted: #526476;
+    --disabled: #71808f;
+    --accent: #006a91;
+    --selected: #d7edf7;
+    --danger: #a42b34;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -130,7 +169,7 @@ body {
   color: var(--text);
 }
 
-.nav-item[aria-selected="true"] {
+.nav-item[aria-current="page"] {
   background: var(--selected);
   color: var(--text);
 }
@@ -412,6 +451,19 @@ button.danger:hover:not(:disabled) {
   height: 26px;
   padding: 0 9px;
   font-size: 12px;
+}
+
+@media (max-width: 960px) {
+  .capture {
+    grid-template-columns: 56px minmax(0, 1fr);
+    row-gap: 7px;
+  }
+
+  .capture__actions {
+    grid-column: 2;
+    flex-wrap: wrap;
+    opacity: 1;
+  }
 }
 
 .badge {

@@ -9,7 +9,10 @@
 
 import { mountHistory } from "./history";
 import { mountSettings } from "./settings";
-import { toast } from "./dom";
+import { h, render } from "./dom";
+import { listen } from "@tauri-apps/api/event";
+import { api, describeError } from "./ipc";
+import type { Theme } from "./ipc";
 
 const VIEWS = {
   settings: mountSettings,
@@ -33,11 +36,19 @@ async function main(): Promise<void> {
       : "Kova Screen — Settings";
 
   try {
-    await VIEWS[currentView()](root);
+    await listen<Theme>("theme-changed", ({ payload }) => {
+      document.documentElement.dataset.theme = payload;
+    });
+    const settings = await api.getSettings();
+    document.documentElement.dataset.theme = settings.settings.general.theme;
+    await VIEWS[currentView()](root, settings);
   } catch (error) {
     // A mount failure would otherwise leave a blank window with no explanation.
     console.error(error);
-    toast("This window could not be loaded.", "error");
+    render(root, h("main", { class: "empty" },
+      h("p", {}, describeError(error)),
+      h("button", { onClick: () => window.location.reload() }, "Try again"),
+    ));
   }
 }
 

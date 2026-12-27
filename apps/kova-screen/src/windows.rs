@@ -9,7 +9,8 @@
 
 use std::sync::Arc;
 
-use tauri::{AppHandle, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
+use kova_screen_core::settings::Theme;
+use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
 
 use crate::app::AppState;
 
@@ -49,18 +50,39 @@ fn open<R: Runtime>(
     }
 
     let url = WebviewUrl::App(format!("index.html?view={label}").into());
+    let theme = app.state::<Arc<AppState>>().settings().general.theme;
     WebviewWindowBuilder::new(app, label, url)
         .title(title)
         .inner_size(width, height)
         .min_inner_size(560.0, 420.0)
         .resizable(true)
         .center()
+        .theme(native_theme(theme))
         // The frontend paints the Kova canvas colour; matching it here removes
         // the white flash a WebView otherwise shows while it loads.
-        .background_color(tauri::window::Color(0x10, 0x12, 0x14, 0xFF))
+        .background_color(if theme == Theme::Light {
+            tauri::window::Color(0xF5, 0xF7, 0xF9, 0xFF)
+        } else {
+            tauri::window::Color(0x10, 0x12, 0x14, 0xFF)
+        })
         .build()?;
 
     Ok(())
+}
+
+fn native_theme(theme: Theme) -> Option<tauri::Theme> {
+    match theme {
+        Theme::Dark => Some(tauri::Theme::Dark),
+        Theme::Light => Some(tauri::Theme::Light),
+        Theme::System => None,
+    }
+}
+
+pub fn apply_theme<R: Runtime>(app: &AppHandle<R>, theme: Theme) -> tauri::Result<()> {
+    for window in app.webview_windows().values() {
+        window.set_theme(native_theme(theme))?;
+    }
+    app.emit("theme-changed", theme)
 }
 
 /// Opens the capture folder in Explorer, creating it if needed.

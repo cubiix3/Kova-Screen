@@ -55,6 +55,15 @@ export function render(parent: HTMLElement, ...children: Child[]): void {
 
 /** A labelled settings row. */
 export function field(label: string, hint: string | null, control: Node): HTMLElement {
+  if (control instanceof HTMLElement) {
+    const input = control.matches("input, select, textarea")
+      ? control
+      : control.querySelector<HTMLElement>("input, select, textarea");
+    if (input) {
+      input.id = `field-${label.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+      input.setAttribute("aria-label", label);
+    }
+  }
   return h(
     "div",
     { class: "field" },

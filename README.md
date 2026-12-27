@@ -72,11 +72,17 @@ magnifier that follows the pointer.
 | <kbd>Enter</kbd> | Capture the display under the pointer |
 | <kbd>Space</kbd> | Repeat the previous rectangle |
 | Arrow keys | Nudge the corner; with <kbd>Shift</kbd>, ten pixels |
+| <kbd>C</kbd> | Copy the HEX color under the pointer in the frozen screenshot selector |
 | <kbd>Esc</kbd> or right-click | Cancel |
 
 For a still image the desktop is frozen first, so the file matches what you
 selected. A recording only needs the target, so its selector does not copy the
 desktop.
+
+For a recording, releasing a dragged rectangle leaves it selected. Drag its
+interior to move it, drag an edge or corner to resize it, or use the arrow keys
+to move it by one pixel (ten with Shift). Press Enter to start recording.
+Screenshots still capture immediately on release.
 
 ### Recording
 
@@ -90,7 +96,7 @@ desktop.
 - A small overlay shows the elapsed time, **Pause** and **Stop**, and is kept
   out of the recording itself.
 
-There is no audio yet.
+MP4 recordings are video-only. GIFs have no audio either.
 
 ### After the capture
 
@@ -103,6 +109,12 @@ There is no audio yet.
   GIFs; vgy.me does not accept MP4), with the link copied for you if you like.
 - **Recent Captures** lists everything with open, reveal, copy image, copy
   file, copy path, upload and delete, and refreshes as you capture.
+- **Pin** a screenshot from Recent Captures to keep a movable reference image
+  above other windows. Use its Copy button or Ctrl+C to copy the original
+  image, and Close or Esc to dismiss it.
+
+Settings and Recent Captures support Dark, Light and System themes. Open
+windows update when the preference changes; System follows Windows.
 
 ### Displays
 
@@ -127,6 +139,10 @@ Every binding can be changed in Settings. Two actions on the same shortcut are
 refused, however the modifiers are written, and if another application already
 owns a combination, Settings names it instead of the hotkey silently doing
 nothing.
+
+<kbd>Print Screen</kbd> is the default region shortcut. If Windows is set to
+open Snipping Tool when you press Print Screen, Kova Screen turns that per-user
+setting off when it registers the key, so the key reaches Kova Screen instead.
 
 ## Install
 
@@ -230,7 +246,6 @@ row and the upload are warnings beside a capture that already worked.
 
 Being considered, in no committed order:
 
-- Audio in MP4 recordings, desktop and microphone
 - Another upload provider that accepts MP4
 - Scrolling capture
 

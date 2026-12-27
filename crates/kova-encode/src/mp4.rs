@@ -191,20 +191,32 @@ impl Mp4Recorder {
         let writer = unsafe { MFCreateSinkWriterFromURL(&url, None, Some(&attributes)) }
             .map_err(|e| Error::Encode(format!("could not create the mp4 file: {e}")))?;
 
-        let output = Self::output_type(&options)?;
-        // SAFETY: `output` is a fully configured media type.
-        let stream = unsafe { writer.AddStream(&output) }.map_err(|e| {
-            Error::Encode(format!("no h.264 encoder accepted this configuration: {e}"))
-        })?;
+        let configured = (|| -> Result<u32> {
+            let output = Self::output_type(&options)?;
+            // SAFETY: `output` is a fully configured media type.
+            let stream = unsafe { writer.AddStream(&output) }.map_err(|e| {
+                Error::Encode(format!("no h.264 encoder accepted this configuration: {e}"))
+            })?;
 
-        let input = Self::input_type(&options)?;
-        // SAFETY: `stream` was just returned by AddStream.
-        unsafe { writer.SetInputMediaType(stream, &input, None) }
-            .map_err(|e| Error::Encode(format!("the encoder rejected the frame format: {e}")))?;
+            let input = Self::input_type(&options)?;
+            // SAFETY: `stream` was just returned by AddStream.
+            unsafe { writer.SetInputMediaType(stream, &input, None) }.map_err(|e| {
+                Error::Encode(format!("the encoder rejected the frame format: {e}"))
+            })?;
 
-        // SAFETY: called once, after the stream is fully configured.
-        unsafe { writer.BeginWriting() }
-            .map_err(|e| Error::Encode(format!("could not start writing the mp4: {e}")))?;
+            // SAFETY: called once, after the stream is fully configured.
+            unsafe { writer.BeginWriting() }
+                .map_err(|e| Error::Encode(format!("could not start writing the mp4: {e}")))?;
+            Ok(stream)
+        })();
+        let stream = match configured {
+            Ok(stream) => stream,
+            Err(error) => {
+                drop(writer);
+                let _ = std::fs::remove_file(path);
+                return Err(error);
+            }
+        };
 
         Ok(Self {
             writer: Some(writer),
