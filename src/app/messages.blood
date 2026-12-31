@@ -1,0 +1,51 @@
+/// Private messages of the main window. Results travel as a box handle in `lParam`.
+namespace kova.msg
+
+pub const TRAY: u32 = 0x0401
+pub const PICKED: u32 = 0x0402
+pub const SHOT_DONE: u32 = 0x0403
+pub const TOAST_GONE: u32 = 0x0404
+/// `wParam` is an action number; also sent by a second instance.
+pub const ACTION: u32 = 0x0405
+pub const UPLOAD_DONE: u32 = 0x0406
+/// `lParam` boxes a `kova.settings.Settings`.
+pub const SETTINGS: u32 = 0x0407
+pub const WINDOW_GONE: u32 = 0x0408
+pub const RECORDER: u32 = 0x0409
+/// `lParam` boxes the history id and the path.
+pub const UPLOAD: u32 = 0x040A
+/// `lParam` boxes a bitmap to pin.
+pub const PIN: u32 = 0x040B
+/// `lParam` boxes a `kova.capture.Note`.
+pub const NOTE: u32 = 0x040C
+/// The settings window asks to pause the hotkeys while a new one is typed (`wParam` 1) and to resume them (0).
+pub const HOTKEYS: u32 = 0x040D
+/// To the control bar: recorded seconds in `wParam`.
+pub const BAR_TIME: u32 = 0x040E
+/// The countdown of the control bar has ended.
+pub const COUNTDOWN: u32 = 0x040F
+/// To the control bar: 0 records, 1 is paused, 2 completes the file.
+pub const BAR_STATE: u32 = 0x0410
+/// To the settings and history windows; `lParam` boxes a `kova.panel.Report`.
+pub const REPORT: u32 = 0x0411
+/// To the history window: something was added or changed.
+pub const CHANGED: u32 = 0x0412
+/// To the history window: a finished `kova.gallery.Outcome`, list or thumbnail.
+pub const OUTCOME: u32 = 0x0413
+pub const LISTED: u32 = 0x0414
+pub const THUMB: u32 = 0x0415
+pub const THUMBS_DONE: u32 = 0x0416
+/// To the window: show page `wParam`.
+pub const PAGE: u32 = 0x0417
+/// From the window to its page: colors changed, or with `wParam` 1 the font sizes.
+pub const RESTYLED: u32 = 0x0418
+/// From the window to its page: another program is in front now.
+pub const LEFT: u32 = 0x0419
+/// From the gallery to the window: list or grid in `wParam`, order in `lParam`.
+pub const VIEW: u32 = 0x041A
+/// `lParam` boxes the window's `kova.settings.Place`.
+pub const PLACE: u32 = 0x041B
+/// To the window: use the scale in `wParam` (dpi). Windows does not deliver WM_DPICHANGED from the interface tests.
+pub const SCALE: u32 = 0x041D
+/// From a status card: `wParam` is what to do with its file.
+pub const CARD: u32 = 0x041C

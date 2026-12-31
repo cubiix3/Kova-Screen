@@ -1,0 +1,170 @@
+/// Displays, windows and GDI screen reads, all in physical pixels.
+namespace kova.screen
+
+@derive(Copy) pub struct Monitor { pub handle: u64, pub area: kova.geom.Rect, pub work: kova.geom.Rect, pub dpi: u32, pub primary: bool }
+@derive(Copy) pub struct Window { pub hwnd: u64, pub area: kova.geom.Rect }
+
+pub fn monitors() -> Vec<Monitor> needs { kova.win.W, std.Unsafe } {
+    let out: Vec<Monitor> = []
+    for h in kova.win.all_monitors() { if describe(h) is .Some(m) { out.push(m) } }
+    out
+}
+
+priv fn describe(handle: u64) -> Option<Monitor> needs { kova.win.W } {
+    let zero = kova.win.Edges { l: 0, t: 0, r: 0, b: 0 }
+    let i = kova.win.MonitorInfo { size: 40, area: zero, work: zero, flags: 0 }
+    if kova.win.W.monitor_info(handle, mut i) == 0 { return .None }
+    let (x, y) = (96u32, 96u32)
+    let _ = kova.win.W.monitor_dpi(handle, 0, mut x, mut y)
+    .Some(Monitor { handle, area: i.area.rect(), work: i.work.rect(), dpi: x, primary: i.flags & 1 != 0 })
+}
+
+/// The display that holds the point, or the nearest one.
+pub fn monitor_at(p: kova.geom.Point) -> Option<Monitor> needs { kova.win.W } {
+    describe(kova.win.W.monitor_from_point(p.x.to_u32().to_u64() | p.y.to_u32().to_u64() << 32, 2))
+}
+
+pub fn desktop(ms: [Monitor]) -> kova.geom.Rect {
+    let r = kova.geom.Rect.new(0, 0, 0, 0)
+    for m in ms { r = r.union(m.area) }
+    r
+}
+
+pub fn cursor() -> kova.geom.Point needs { kova.win.W } {
+    let p = kova.win.Pt { x: 0, y: 0 }
+    let _ = kova.win.W.cursor_pos(mut p)
+    kova.geom.Point { x: p.x, y: p.y }
+}
+
+/// The visible frame, without the invisible resize border.
+pub fn frame(hwnd: u64) -> kova.geom.Rect needs { kova.win.W } {
+    let e = kova.win.Edges { l: 0, t: 0, r: 0, b: 0 }
+    if kova.win.W.dwm_get(hwnd, 9, mut e, 16) < 0 { let _ = kova.win.W.window_rect(hwnd, mut e) }
+    e.rect()
+}
+
+pub fn is_capturable(hwnd: u64) -> bool needs { kova.win.W } {
+    if kova.win.W.is_visible(hwnd) == 0 || kova.win.W.is_iconic(hwnd) != 0 { return false }
+    if kova.win.W.get_long(hwnd, -20) & 0x80 != 0 { return false }
+    let cloaked: u32 = 0
+    if kova.win.W.dwm_get_int(hwnd, 14, mut cloaked, 4) >= 0 && cloaked != 0 { return false }
+    kova.win.W.text_length(hwnd) > 0 && !frame(hwnd).is_empty()
+}
+
+/// Capturable windows, front to back.
+pub fn windows() -> Vec<Window> needs { kova.win.W, std.Unsafe } {
+    let out: Vec<Window> = []
+    for h in kova.win.all_windows() { if is_capturable(h) { out.push(Window { hwnd: h, area: frame(h) }) } }
+    out
+}
+
+@derive(Copy) pub struct Pointer { pub icon: u64, pub x: i32, pub y: i32 }
+
+/// The visible mouse pointer and the screen position of its image.
+pub fn pointer() -> Option<Pointer> needs { kova.win.W } {
+    let c = kova.win.CursorInfo { size: 24, flags: 0, cursor: 0, x: 0, y: 0 }
+    if kova.win.W.cursor_info(mut c) == 0 || c.flags != 1 || c.cursor == 0 { return .None }
+    let i = kova.win.IconInfo { icon: 0, hot_x: 0, hot_y: 0, pad: 0, mask: 0, color: 0 }
+    if kova.win.W.icon_info(c.cursor, mut i) == 0 { return .None }
+    if i.mask != 0 { let _ = kova.win.W.delete_object(i.mask) }
+    if i.color != 0 { let _ = kova.win.W.delete_object(i.color) }
+    .Some(Pointer { icon: c.cursor, x: c.x - i.hot_x.to_i32(), y: c.y - i.hot_y.to_i32() })
+}
+
+@repr(C) @derive(Copy) struct Grab { s_dc: u64, bits: u64, x: i32, y: i32, w: i32, h: i32, icon: u64, ix: i32, iy: i32, ok: u64 }
+
+shareable extern service Threads {
+    @c_symbol("kova_grab_thread") fn grab() -> std.ffi.CFn<u64>;
+}
+
+@c_fn("kova_grab_thread") pub fn grab_thread(mut g: Grab) -> u32 {
+    provide { kova.win.W, kova.win.Kernels } { provide { std.Unsafe, kova.win.Com } {
+        let screen = kova.win.W.get_dc(0)
+        // CAPTUREBLT also reads layered windows.
+        g.ok = kova.win.W.blit(g.s_dc, 0, 0, g.w, g.h, screen, g.x, g.y, 0x40CC0020).to_u64()
+        let _ = kova.win.W.release_dc(0, screen)
+        if g.icon != 0 { let _ = kova.win.W.draw_icon(g.s_dc, g.ix - g.x, g.iy - g.y, g.icon, 0, 0, 0, 0, 3) }
+        let _ = kova.win.W.gdi_flush()
+        kova.win.Com.words(kova.win.Kernels.opaque().raw(), g.bits, g.w.to_u64() * g.h.to_u64())
+    } }
+    0
+}
+
+/// Screen reads in flight, one thread per area: displays on different adapters do not wait for each other.
+pub struct Grabs { pub surfaces: Vec<kova.win.Surface>, priv jobs: Vec<u64>, priv threads: Vec<u64> }
+
+pub fn grab(areas: [kova.geom.Rect], with_pointer: bool) -> Grabs needs { kova.win.W, Threads, std.Unsafe } fails { kova.Fault } {
+    let p: Option<Pointer> = if with_pointer { pointer() } else { .None }
+    let g = Grabs { surfaces: [], jobs: [], threads: [] }
+    for a in areas {
+        let s = kova.win.Surface.new(a.w, a.h) catch { kova.Fault { text } => { g.abandon(); fail kova.Fault { text } } }
+        g.surfaces.push(s)
+        let job = kova.win.block(64)
+        std.ffi.MutPtr.from_raw<Grab>(job).write(Grab { s_dc: s.dc, bits: s.bits, x: a.x, y: a.y, w: a.w, h: a.h, icon: if p is .Some(v) { v.icon } else { 0 }, ix: if p is .Some(v) { v.x } else { 0 }, iy: if p is .Some(v) { v.y } else { 0 }, ok: 0 })
+        g.jobs.push(job)
+        let t = kova.win.W.create_thread(0, 0, Threads.grab(), job, 0, 0)
+        if t == 0 { g.abandon(); fail kova.Fault { text: kova.t("Windows konnte die Aufnahme nicht starten.", "Windows could not start the capture.") } }
+        g.threads.push(t)
+    }
+    g
+}
+
+/// Waits for grab `i`; `false` when Windows refused to read the screen, for example on the lock screen.
+pub fn Grabs.finish(g: Grabs, i: u64) -> bool needs { kova.win.W, std.Unsafe } {
+    let _ = kova.win.W.wait(g.threads[i], 0xffffffff)
+    std.ffi.Ptr.from_raw<Grab>(g.jobs[i]).read().ok != 0
+}
+
+/// Waits for the first of `open` to finish and takes it off the list.
+pub fn Grabs.next(g: Grabs, mut open: Vec<u64>) -> u64 needs { kova.win.W } requires !open.is_empty() {
+    let handles = [g.threads[i] for i in open]
+    let at = kova.win.W.wait_many(handles.len().to_u32(), handles, 0, 0xffffffff).to_u64()
+    open.remove(if at < open.len() { at } else { 0 }) ?? 0
+}
+
+/// Frees everything except the surfaces.
+pub fn Grabs.close(mut g: Grabs) needs { kova.win.W } {
+    for t in g.threads { let _ = kova.win.W.wait(t, 0xffffffff); let _ = kova.win.W.close(t) }
+    for j in g.jobs { kova.win.release(j) }
+    g.threads.clear()
+    g.jobs.clear()
+}
+
+pub fn Grabs.abandon(mut g: Grabs) needs { kova.win.W } {
+    g.close()
+    for s in g.surfaces { s.free() }
+    g.surfaces.clear()
+}
+
+/// Reads `area` now. Parts outside every display stay black.
+pub fn shot(area: kova.geom.Rect, with_pointer: bool) -> kova.pixels.Bitmap needs { kova.win.W, Threads, std.Unsafe } fails { kova.Fault } {
+    let parts = [m.area.intersect(area) for m in monitors() if !m.area.intersect(area).is_empty()]
+    if parts.is_empty() { fail kova.Fault { text: kova.t("Dieser Bereich liegt auf keinem Monitor.", "That area is not on any display.") } }
+    let g = grab(parts, with_pointer)?
+    let ok = true
+    for i in 0..parts.len() { ok = g.finish(i) && ok }
+    g.close()
+    let out = join(parts, g.surfaces, area)
+    g.abandon()
+    if !ok { fail kova.Fault { text: kova.t("Windows hat das Lesen des Bildschirms verweigert.", "Windows did not allow reading the screen.") } }
+    out
+}
+
+/// Assembles `area` from surfaces that hold the screen rectangles `parts`.
+pub fn join(parts: [kova.geom.Rect], surfaces: [kova.win.Surface], area: kova.geom.Rect) -> kova.pixels.Bitmap needs { kova.win.W } {
+    for i in 0..parts.len() { if parts[i].intersect(area) == area { return surfaces[i].crop(area.offset(-parts[i].x, -parts[i].y)) } }
+    let line = area.w.to_u64() * 4
+    let px: Vec<u8> = Vec.filled(line * area.h.to_u64(), 0u8)
+    let at: u64 = 3
+    while at < px.len() { px[at] = 255; at += 4 }
+    let _ = kova.win.W.gdi_flush()
+    for i in 0..parts.len() {
+        let r = parts[i].intersect(area)
+        for y in r.y..r.bottom() {
+            let to = (y - area.y).to_u64() * line + (r.x - area.x).to_u64() * 4
+            let n = r.w.to_u64() * 4
+            let _ = kova.win.W.copy_bytes_out(mut px[to..to + n], surfaces[i].at(r.x - parts[i].x, y - parts[i].y), n)
+        }
+    }
+    kova.pixels.Bitmap { w: area.w.to_u32(), h: area.h.to_u32(), px }
+}

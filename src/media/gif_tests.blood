@@ -1,0 +1,86 @@
+namespace kova.gif_tests
+
+/// Decodes with the independent reader of Blood's image package.
+priv fn decode(data: [u8]) -> (Vec<Vec<u8>>, Vec<u32>) fails { image.Error } {
+    let r = image.gif_open(data, image.Caps.default())?
+    let frames: Vec<Vec<u8>> = []
+    let delays: Vec<u32> = []
+    while image.gif_next(data, mut r)? is .Some(f) {
+        delays.push(f.delay_ms / 10)
+        frames.push(r.frame().pixels.clone())
+    }
+    (frames, delays)
+}
+
+priv fn noise(n: u64, seed: u32) -> Vec<u32> {
+    let s = seed
+    let out: Vec<u32> = []
+    for _ in 0..n { s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345); out.push(0xff000000 | (s >> 8)) }
+    out
+}
+
+test "flat colors survive exactly and unchanged pixels stay" {
+    let (w, h) = (40u32, 30u32)
+    let a: Vec<u32> = Vec.filled(1200, 0xff102030u32)
+    let b = a.clone()
+    for i in 100..140 { b[i] = 0xffe0a050 }
+    let e = kova.gif.Encoder.new(w, h, 0)
+    let out: Vec<u8> = []
+    e.push(a, 0, mut out)
+    e.push(a, 100, mut out)
+    e.push(b, 200, mut out)
+    e.finish(500, mut out)
+    let (frames, delays) = decode(out)?
+    assert frames.len() == 2 && delays == [20u32, 30]
+    assert frames[0][0] == 0x10 && frames[0][1] == 0x20 && frames[0][2] == 0x30 && frames[0][3] == 255
+    assert frames[1][100 * 4] == 0xe0 && frames[1][100 * 4 + 1] == 0xa0 && frames[1][100 * 4 + 2] == 0x50
+    assert frames[1][99 * 4] == 0x10 && frames[1][140 * 4] == 0x10
+}
+
+test "noise fills and resets the LZW table without corrupting pixels" {
+    let px = noise(200 * 120, 9)
+    let e = kova.gif.Encoder.new(200, 120, 0)
+    let out: Vec<u8> = []
+    e.push(px, 0, mut out)
+    e.push(noise(200 * 120, 77), 40, mut out)
+    e.finish(80, mut out)
+    let (frames, _) = decode(out)?
+    assert frames.len() == 2
+    // 255 colours cannot match random noise; the average error shows that no pixel is misplaced.
+    let err: u64 = 0
+    for i in 0..px.len() {
+        let (r, g, b) = ((px[i] >> 16 & 255).to_i64(), (px[i] >> 8 & 255).to_i64(), (px[i] & 255).to_i64())
+        err += ((r - frames[0][i * 4].to_i64()).abs() + (g - frames[0][i * 4 + 1].to_i64()).abs() + (b - frames[0][i * 4 + 2].to_i64()).abs()).to_u64()
+    }
+    assert err / px.len() < 48
+}
+
+test "wide recordings are scaled down in proportion" {
+    let e = kova.gif.Encoder.new(400, 100, 160)
+    let out: Vec<u8> = []
+    e.push(Vec.filled(40_000, 0xff336699u32), 0, mut out)
+    e.finish(100, mut out)
+    assert e.w == 160 && e.h == 40
+    let (frames, delays) = decode(out)?
+    assert frames[0].len() == 160 * 40 * 4 && frames[0][0] == 0x33 && delays == [10u32]
+}
+
+test "rounded delays do not drift over a long recording" {
+    let e = kova.gif.Encoder.new(8, 8, 0)
+    let out: Vec<u8> = []
+    for i in 0..90u64 { e.push(noise(64, i.to_u32() + 1), i * 1000 / 30, mut out) }
+    e.finish(3000, mut out)
+    let (frames, delays) = decode(out)?
+    let total: u32 = 0
+    for d in delays { total += d }
+    assert frames.len() == 90 && total == 300
+}
+
+test "a single pixel recording is valid" {
+    let e = kova.gif.Encoder.new(1, 1, 0)
+    let out: Vec<u8> = []
+    e.push([0xffabcdefu32], 0, mut out)
+    e.finish(0, mut out)
+    let (frames, delays) = decode(out)?
+    assert frames[0] == [0xabu8, 0xcd, 0xef, 255] && delays == [2u32]
+}

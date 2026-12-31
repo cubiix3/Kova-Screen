@@ -1,0 +1,32 @@
+namespace kova.pixels_tests
+
+test "dimming rounds each channel and sets alpha" {
+    let src: Vec<u32> = [0x00ffffff, 0xff000000, 0x12345678]
+    let dst: Vec<u32> = [0, 0, 0]
+    kova.pixels.dim(src, mut dst)
+    assert dst == [0xff8c8c8cu32, 0xff000000, 0xff1d2f42]
+}
+
+test "swapping red and blue twice is the identity for every length" {
+    for n in [1u64, 3, 4, 5, 9] {
+        let px: Vec<u8> = [(i * 7).to_u8() for i in 0..n * 4]
+        let orig = px.clone()
+        kova.pixels.swap_red_blue(mut px)
+        assert px[0] == orig[2] && px[2] == orig[0] && px[1] == orig[1] && px[3] == orig[3]
+        kova.pixels.swap_red_blue(mut px)
+        assert px == orig
+    }
+}
+
+test "colors print as HEX" { assert kova.pixels.hex(0xff86d5f4) == "#86D5F4" && kova.pixels.hex(0) == "#000000" }
+
+test "shrinking averages whole boxes per channel" {
+    let src: Vec<u32> = [0xff000000, 0xff646464, 0xffc8c8c8, 0xff646464]
+    let out: Vec<u32> = []
+    kova.pixels.shrink(src, 2, 2, 1, 1, mut out)
+    assert out == [0xff646464u32]
+    kova.pixels.shrink(src, 2, 2, 2, 2, mut out)
+    assert out == src
+    kova.pixels.shrink([0xffff0000u32, 0xff0000ff, 0xff00ff00, 0xffff00ff, 0xff000000], 5, 1, 2, 1, mut out)
+    assert out == [0xff800080u32, 0xff555555]
+}

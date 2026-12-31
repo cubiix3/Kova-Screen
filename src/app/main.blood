@@ -1,0 +1,575 @@
+/// Start-up, the hidden main window and everything that decides what happens next.
+namespace kova
+
+pub const VERSION: str = "1.0.0"
+/// The compiler in `scripts/setup.ps1`.
+pub const TOOLCHAIN: str = "0.0.28"
+
+/// The order matches the menu, the hotkey list and `kova.msg.ACTION`.
+@derive(Copy, Eq) pub enum Action { None, Region, Window, Display, All, Repeat, Mp4, Gif, Stop, History, Folder, Settings, Exit, Pause }
+
+pub fn Action.of(n: u64) -> Action {
+    let all = [Action.None, .Region, .Window, .Display, .All, .Repeat, .Mp4, .Gif, .Stop, .History, .Folder, .Settings, .Exit, .Pause]
+    if n < all.len() { all[n] } else { .None }
+}
+
+/// The number of each hotkey in the settings, which its row there uses too, and the action it starts.
+pub const HOTKEYS: [(u32, u32); 11] = [(40, 1), (41, 2), (42, 3), (43, 4), (44, 5), (45, 6), (46, 7), (47, 8), (48, 13), (49, 9), (50, 11)]
+
+pub struct App {
+    pub hwnd: u64,
+    pub ctx: kova.capture.Ctx,
+    /// Registry value for autostart.
+    pub run_name: str,
+    pub settings: kova.settings.Settings,
+    pub look: kova.theme.Palette,
+    pub phase: kova.machine.Phase = .Idle,
+    pub purpose: Action = .None,
+    /// Waits for the capture delay.
+    pub delayed: Action = .None,
+    pub overlay: u64 = 0,
+    pub last: Option<kova.geom.Rect> = .None,
+    pub toast: u64 = 0,
+    pub notes: Vec<kova.capture.Note>,
+    pub uploads: Vec<kova.upload.Job>,
+    pub uploading: bool = false,
+    /// Hotkey numbers and what is wrong with them.
+    pub hotkey_errors: Vec<(u32, str)>,
+    pub panel: u64 = 0,
+    /// The window stepped aside for a capture that was started from it.
+    pub aside: bool = false,
+    /// Successful captures the visible card stands for.
+    pub merged: u32 = 0,
+    pub topic: kova.capture.Topic = .App,
+    pub rec: Rec = Rec {},
+    pub job: Option<kova.recorder.Job> = .None,
+    pub icon: u64 = 0,
+    pub taskbar: u32 = 0,
+    /// Shots whose worker has not reported yet; exiting waits for them.
+    pub busy: u32 = 0,
+    pub leaving: bool = false,
+}
+
+/// Handles of the running recording; 0 where nothing is open.
+@derive(Copy) pub struct Rec { pub bar: u64 = 0, pub edge: u64 = 0, pub stop: u64 = 0, pub run: u64 = 0, pub thread: u64 = 0 }
+
+/// Everything the main window calls into Windows for.
+pub layer Os = {
+    kova.win.W, kova.win.Kernels, MainProc, kova.overlay.Proc, kova.toast.Proc, kova.pin.Proc, kova.ui.Ctl, kova.shell.Sh, kova.tray.Tray,
+    kova.history.Sql, kova.capture.Threads, kova.screen.Threads, kova.upload.Threads,
+    kova.recorder.Threads, kova.bar.Proc, kova.panel.Os, kova.setup.All,
+}
+
+shareable extern service MainProc { @c_symbol("kova_main_proc") fn proc() -> std.ffi.CFn<u64>; }
+
+priv const DELAY_TIMER: u64 = 1
+priv const TRAY_TIMER: u64 = 2
+/// Lets the window disappear from the screen before a capture.
+priv const ASIDE_MS: u32 = 80
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Os } {
+        provide { std.Unsafe, kova.win.Com } {
+            kova.win.system_dlls_only()
+            let args = std.os.args()
+            if kova.setup.run(args) is .Some(code) { return code }
+            let dir = kova.files.data_dir()
+            let minimized = false
+            let i: u64 = 0
+            while i < args.len() {
+                if args[i] == "--minimized" { minimized = true }
+                if args[i] == "--data-dir" && i + 1 < args.len() { i += 1; dir = args[i].clone() }
+                i += 1
+            }
+            let profile = if dir == kova.files.data_dir() { "" } else { " $dir" }
+            let title = "Kova Screen main$profile"
+            let name = "KovaScreen${std.text.replace(profile, "\\", "/")}"
+            let _ = kova.win.W.create_mutex(0, 0, kova.win.wide("Local\\$name"))
+            if kova.win.W.last_error() == 183 {
+                let other = kova.win.W.find_window(kova.win.wide("KovaMain"), kova.win.wide(title))
+                if other != 0 {
+                    let pid: u32 = 0
+                    let _ = kova.win.W.window_thread(other, mut pid)
+                    let _ = kova.win.W.allow_foreground(pid)
+                    let _ = kova.win.W.post(other, kova.msg.ACTION, 11, 0)
+                }
+                return 0
+            }
+            kova.win.register("KovaMain", MainProc.proc(), 32512, 0)
+            kova.overlay.register()
+            kova.toast.register()
+            kova.pin.register()
+            kova.bar.register()
+            kova.panel.register()
+            let (settings, problem) = kova.files.load(dir)
+            kova.use_language(settings.general.language)
+            let look = kova.theme.pick(settings.general.theme)
+            let quiet = minimized || settings.general.start_minimized
+            let raw = std.hot.box_new<App>(App {
+                hwnd: 0, ctx: kova.capture.Ctx { main: 0, dir, secret: "KovaScreen:vgy.me$profile" }, run_name: name, settings, look,
+                notes: [], uploads: [], hotkey_errors: [],
+            })
+            let hwnd = kova.win.open("KovaMain", title, 0, 0, kova.geom.Rect.new(0, 0, 0, 0), 0, raw)
+            if hwnd == 0 { return 1 }
+            let app = std.hot.box_take<App>(raw)
+            app.begin(hwnd)
+            if problem is .Some(text) { app.note("Kova Screen", text) }
+            std.hot.box_put<App>(raw, move app)
+            if !quiet { let _ = kova.win.W.post(hwnd, kova.msg.ACTION, 11, 0) }
+            pump()
+            std.hot.box_drop<App>(raw)
+        }
+    }
+    0
+}
+
+/// The message loop. Windows with tab stops get dialog keyboard handling.
+priv fn pump() needs { kova.win.W } {
+    let m = kova.win.Msg { hwnd: 0, message: 0, pad: 0, wp: 0, lp: 0, time: 0, x: 0, y: 0, pad2: 0 }
+    while kova.win.W.get_message(mut m, 0, 0, 0) > 0 {
+        let root = if m.hwnd == 0 { 0 } else { kova.win.W.get_ancestor(m.hwnd, 2) }
+        if root != 0 && kova.win.W.get_long(root, -20) & 0x10000 != 0 {
+            if m.message == kova.win.WM_KEYDOWN && kova.win.W.key_state(17) < 0 && !is_edit(m.hwnd) { let _ = kova.win.W.send(root, kova.win.WM_ACCEL, m.wp, 0) }
+            if kova.win.W.dialog_message(root, m) != 0 { continue }
+        }
+        let _ = kova.win.W.translate(m)
+        let _ = kova.win.W.dispatch(m)
+    }
+}
+
+priv fn is_edit(h: u64) -> bool needs { kova.win.W } { kova.win.W.get_long(h, -12) >> 12 == kova.ui.EDIT.to_u64() }
+
+@c_fn("kova_main_proc")
+pub fn main_proc(h: u64, m: u32, wp: u64, lp: i64) -> i64 {
+    provide { std.sys.Host, Os } {
+        provide { std.Unsafe, kova.win.Com } {
+            let raw = kova.win.state_of(h, m, lp)
+            if raw == 0 { return kova.win.W.def_proc(h, m, wp, lp) }
+            // The menu runs its own message loop, so the state must be free meanwhile.
+            if m == kova.msg.TRAY {
+                let what = (lp & 0xffff).to_u32()
+                let pick = if what == kova.win.WM_LBUTTONUP { std.hot.try_with_box<App, u32>(raw) { a => match a.settings.general.tray_click { .History => 9, .Settings => 11, .Region => 1 } } ?? 9 }
+                    else if what == kova.win.WM_RBUTTONUP || what == kova.win.WM_CONTEXTMENU {
+                        let .Some((items, look)) = std.hot.try_with_box<App, (Vec<(u32, str)>, kova.theme.Palette)>(raw) { a => (a.menu(), a.look) } else { return 0 }
+                        kova.theme.menus(look)
+                        kova.tray.menu(h, items, .None, 0)
+                    } else { 0 }
+                if pick != 0 { let _ = kova.win.W.post(h, kova.msg.ACTION, pick.to_u64(), 0) }
+                return 0
+            }
+            let .Some(app) = std.hot.try_box_take<App>(raw) else {
+                // Private messages carry results that must not get lost.
+                if m >= kova.win.WM_USER && m < kova.win.WM_USER + 0x100 || m == kova.win.WM_HOTKEY { let _ = kova.win.W.post(h, m, wp, lp); return 0 }
+                return kova.win.while_busy(h, m, wp, lp)
+            }
+            let reply = app.handle(m, wp, lp)
+            std.hot.box_put<App>(raw, move app)
+            match reply { .Value { v } => v, .Close => { let _ = kova.win.W.destroy_window(h); 0 }, _ => kova.win.W.def_proc(h, m, wp, lp) }
+        }
+    }
+}
+
+priv fn App.menu(a: App) -> Vec<(u32, str)> needs { kova.win.W } {
+    let groups: Vec<Vec<(u32, str)>> = [
+        match a.phase {
+            .Idle | .Selecting => [(1u32, kova.t("Bereich", "Region")), (2, kova.t("Fenster", "Window")), (3, kova.t("Vollbild", "Full screen")), (4, kova.t("Alle Monitore", "All displays")), (5, kova.t("Letzten Bereich", "Last region")), (0, ""), (6, kova.t("MP4 aufnehmen", "Record MP4")), (7, kova.t("GIF aufnehmen", "Record GIF"))],
+            .Countdown | .Finalizing => [(8u32, kova.t("Aufnahme stoppen", "Stop recording"))],
+            .Recording => [(13u32, kova.t("Pausieren", "Pause")), (8, kova.t("Aufnahme stoppen", "Stop recording"))],
+            .Paused => [(13u32, kova.t("Fortsetzen", "Resume")), (8, kova.t("Aufnahme stoppen", "Stop recording"))],
+        },
+        [(0u32, ""), (9, kova.t("Verlauf", "History")), (10, kova.t("Speicherordner öffnen", "Open the folder")), (11, kova.t("Einstellungen", "Settings")), (0, ""), (12, kova.t("Beenden", "Exit"))],
+    ]
+    let out: Vec<(u32, str)> = []
+    for g in groups { for (n, name) in g {
+        let keys: str = ""
+        for (id, act) in HOTKEYS { if act == n { keys = kova.pages.binding(a.settings.hotkeys, id) } }
+        out.push((n, if keys.is_empty() { name.clone() } else { "$name\t${kova.combo(keys)}" }))
+    } }
+    out
+}
+
+priv fn App.begin(mut a: App, hwnd: u64) needs { Os, std.sys.Env, std.sys.Fs, std.Unsafe } {
+    a.hwnd = hwnd
+    a.ctx.main = hwnd
+    a.icon = kova.win.W.load_image(kova.win.W.get_module(0), 1, 1, kova.win.W.metrics(49), kova.win.W.metrics(50), 0)
+    a.taskbar = kova.win.W.register_message(kova.win.wide("TaskbarCreated"))
+    let _ = kova.win.W.message_filter(hwnd, a.taskbar, 1, 0)
+    a.show_tray()
+    a.bind_hotkeys()
+    // The installed path may have changed since autostart was turned on.
+    if a.settings.general.launch_with_windows { let _ = kova.shell.set_autostart(a.run_name, "--minimized", true) }
+    if std.sys.Fs.exists("${a.ctx.dir}\\history.db") ?? false {
+        try { let db = kova.history.Db.open("${a.ctx.dir}\\history.db")?; let _ = db.recover() ?? (); db.close() } catch { kova.Fault { text } => a.note("Kova Screen", text) }
+    }
+}
+
+/// Explorer may not be ready during sign-in; the timer tries again until the icon is accepted.
+priv fn App.show_tray(a: App) needs { Os } {
+    if kova.tray.put(a.hwnd, a.icon, if a.phase.is_recording() { kova.t("Kova Screen, Aufnahme läuft", "Kova Screen, recording") } else { "Kova Screen" }) { let _ = kova.win.W.kill_timer(a.hwnd, TRAY_TIMER) }
+    else { let _ = kova.win.W.set_timer(a.hwnd, TRAY_TIMER, 2000, 0) }
+}
+
+pub fn App.unbind_hotkeys(a: App) needs { Os } { for i in 1..14i32 { let _ = kova.win.W.unregister_hotkey(a.hwnd, i) } }
+
+/// Registers all hotkeys and collects what went wrong for the settings window.
+pub fn App.bind_hotkeys(mut a: App) needs { Os } {
+    a.unbind_hotkeys()
+    a.hotkey_errors.clear()
+    let taken: Vec<(kova.hotkey.Hotkey, u32)> = []
+    for (id, action) in HOTKEYS {
+        let text = kova.pages.binding(a.settings.hotkeys, id)
+        if text.trim().is_empty() { continue }
+        let keys = kova.combo(text)
+        let .Some(k) = kova.hotkey.Hotkey.parse(text) else { a.hotkey_errors.push((id, kova.t("$keys ist keine Tastenkombination.", "$keys is not a key combination."))); continue }
+        let twin: u32 = 0
+        for (other, n) in taken { if other == k { twin = n } }
+        if twin != 0 { a.hotkey_errors.push((id, kova.t("$keys ist schon für „${kova.pages.hotkey_name(twin)}“ vergeben.", "$keys is already set for ${kova.pages.hotkey_name(twin)}."))); continue }
+        taken.push((k, id))
+        let bare = k.vk == kova.hotkey.VK_PRINT && k.mods == 0
+        if bare { kova.shell.release_print_screen() }
+        if kova.win.W.register_hotkey(a.hwnd, action.to_i32(), k.mods | 0x4000, k.vk) != 0 { continue }
+        a.hotkey_errors.push((id, if kova.win.W.last_error() != 1409 { kova.t("Windows hat $keys nicht angenommen.", "Windows did not accept $keys.") }
+            else if bare { kova.t("Die Druck-Taste gehört Windows oder einem anderen Programm. Schalte in den Windows-Einstellungen „Drucktaste zum Öffnen der Bildschirmaufnahme verwenden“ aus oder wähle eine andere Taste.", "Print Screen belongs to Windows or another app. Turn off \"Use the Print screen key to open screen capture\" in Windows Settings, or choose another key.") }
+            else { kova.t("$keys gehört schon einem anderen Programm.", "$keys is already used by another app.") }))
+    }
+}
+
+/// Takes over changed settings, saves them and tells the open windows how that went.
+priv fn App.apply(mut a: App, move s: kova.settings.Settings) needs { Os, std.sys.Fs } {
+    let autostart = s.general.launch_with_windows != a.settings.general.launch_with_windows
+    a.settings = move s
+    let problem = try { kova.files.store(a.ctx.dir, a.settings)?; "" } catch { kova.Fault { text } => text }
+    if autostart && !kova.shell.set_autostart(a.run_name, "--minimized", a.settings.general.launch_with_windows) { problem = kova.t("Windows hat den Autostart-Eintrag nicht angenommen.", "Windows did not accept the autostart entry.") }
+    kova.use_language(a.settings.general.language)
+    a.bind_hotkeys()
+    a.report(problem)
+}
+
+priv fn App.facts(a: App, problem: str) -> kova.panel.Report { kova.panel.Report { look: a.look, settings: a.settings.clone(), hotkey_errors: a.hotkey_errors.clone(), problem: problem.clone() } }
+
+priv fn App.report(mut a: App, problem: str) needs { Os } {
+    a.look = kova.theme.pick(a.settings.general.theme)
+    if a.panel == 0 { return }
+    let raw = std.hot.box_new_shared<kova.panel.Report>(a.facts(problem))
+    if kova.win.W.post(a.panel, kova.msg.REPORT, 0, raw.to_i64()) == 0 { std.hot.box_drop<kova.panel.Report>(raw) }
+}
+
+priv fn App.animated(a: App) -> bool needs { Os } { kova.panel.moves(a.settings) }
+
+/// Queues a problem or a hint. These are shown even when notifications are off.
+pub fn App.note(mut a: App, title: str, body: str) needs { Os, std.sys.Env, std.Unsafe } { a.queue_note(kova.capture.Note { title: title.clone(), body: body.clone(), problem: true }) }
+
+priv fn App.inform(mut a: App, move n: kova.capture.Note) needs { Os, std.sys.Env, std.Unsafe } {
+    let g = a.settings.general
+    let wanted = match n.topic { .App => true, .Shot => g.notify_screenshots, .Film => g.notify_recordings, .Upload => g.notify_uploads }
+    if n.problem || g.notifications && wanted { a.queue_note(move n) } else { kova.toast.drop_note(n) }
+}
+
+/// Successes share one card, so a quick series of captures does not pile up.
+priv fn App.queue_note(mut a: App, move n: kova.capture.Note) needs { Os, std.sys.Env, std.Unsafe } {
+    if !n.problem && a.toast != 0 && a.notes.is_empty() && a.merged > 0 {
+        if n.topic == a.topic { a.merged += 1; n.title = "${n.title} (${a.merged})" } else { a.merged = 1; a.topic = n.topic }
+        let old = a.toast
+        a.toast = kova.toast.show(a.hwnd, move n, a.look, a.animated())
+        let _ = kova.win.W.destroy_window(old)
+        return
+    }
+    if a.notes.len() < 8 { a.notes.push(move n) } else { kova.toast.drop_note(n) }
+    a.next_note()
+}
+
+priv fn App.next_note(mut a: App) needs { Os, std.sys.Env, std.Unsafe } {
+    if a.toast != 0 || a.notes.is_empty() { return }
+    let n = a.notes.remove(0) ?? return
+    a.merged = if n.problem { 0 } else { 1 }
+    a.topic = n.topic
+    a.toast = kova.toast.show(a.hwnd, move n, a.look, a.animated())
+}
+
+/// Shows the window on `page`; 0 is the last page of the settings.
+priv fn App.open_panel(mut a: App, page: u32) needs { Os, kova.win.Com, std.sys.Env, std.Unsafe } {
+    if a.panel != 0 {
+        let _ = kova.win.W.post(a.panel, kova.msg.PAGE, page.to_u64(), 0)
+        if kova.win.W.is_iconic(a.panel) != 0 || kova.win.W.is_visible(a.panel) == 0 { let _ = kova.win.W.show(a.panel, 9) }
+        a.aside = false
+        kova.win.focus(a.panel)
+        return
+    }
+    let last = a.settings.window.page
+    let to = if page != 0 { page } else if a.settings.general.remember_page && last > kova.panel.HISTORY && last <= kova.panel.ABOUT { last } else { kova.panel.GENERAL }
+    a.panel = kova.panel.show(a.hwnd, a.ctx, to, a.facts(""))
+}
+
+/// Brings the window back after a capture that was started from it.
+priv fn App.come_back(mut a: App) needs { Os } {
+    if !a.aside { return }
+    a.aside = false
+    if a.panel != 0 { let _ = kova.win.W.show(a.panel, 5); kova.win.focus(a.panel) }
+}
+
+/// Works on the file of a status card.
+priv fn App.on_card(mut a: App, what: u32, path: str) needs { Os, std.sys.Env, std.Unsafe } {
+    if what == kova.toast.OPEN {
+        if !kova.shell.open(path) { a.note(kova.t("Nicht geöffnet", "Not opened"), kova.t("Kein Programm kann diese Datei öffnen.", "No program can open this file.")) }
+        return
+    }
+    let low = std.text.ascii_lower_str(path)
+    let act: kova.gallery.Act = if what == kova.toast.PIN { .Pin } else if low.ends_with(".mp4") || low.ends_with(".gif") { .CopyFile } else { .CopyImage }
+    let _ = kova.gallery.start(kova.gallery.Task { act, ctx: a.ctx.clone(), view: a.hwnd, shelf: 0, round: 0, on: [kova.gallery.Target { id: 0, path: path.clone(), link: "", uploaded: false, video: false }], name: "", w: 0, h: 0 })
+}
+
+priv fn App.handle(mut a: App, m: u32, wp: u64, lp: i64) -> kova.win.Reply needs { Os, kova.win.Com, std.sys.Fs, std.sys.Env, std.Unsafe } {
+    if m == a.taskbar && m != 0 { a.show_tray(); return .Value { v: 0 } }
+    match m {
+        kova.win.WM_HOTKEY => a.act(Action.of(wp)),
+        // `lParam` 1: a button in the window, which then steps aside.
+        kova.msg.ACTION => { if lp == 1 { a.start_aside(Action.of(wp)) } else { a.act(Action.of(wp)) } },
+        kova.msg.PICKED => a.picked(lp.to_u64()),
+        kova.msg.SHOT_DONE => {
+            a.busy -= 1
+            a.come_back()
+            a.done(std.hot.box_into_inner<kova.capture.Done>(lp.to_u64()))
+            if a.leaving && a.busy == 0 { return .Close }
+        },
+        kova.msg.COUNTDOWN => { if a.go(.CountdownDone) { a.roll() } },
+        kova.msg.RECORDER => {
+            let _ = a.go(.Ended)
+            a.busy -= 1
+            a.clear_recording()
+            a.come_back()
+            let d = std.hot.box_into_inner<kova.capture.Done>(lp.to_u64())
+            if !d.note.path.is_empty() { match a.settings.recording.after { .Nothing => {}, .Open => { let _ = kova.shell.open(d.note.path) }, .Reveal => { let _ = kova.shell.reveal(d.note.path) } } }
+            a.done(move d)
+            if a.leaving && a.busy == 0 { return .Close }
+            let _ = kova.win.W.trim_memory(~0u64, ~0u64, ~0u64)
+        },
+        // Windows is shutting down: complete the file before the process ends.
+        kova.win.WM_ENDSESSION => { if wp != 0 && a.rec.thread != 0 {
+            let _ = kova.win.W.set_event(a.rec.stop)
+            let _ = kova.win.W.wait(a.rec.thread, 10_000)
+        } },
+        // A card that was replaced reports its end too.
+        kova.msg.TOAST_GONE => { if a.toast == wp { a.toast = 0; a.merged = 0; a.next_note() } },
+        kova.msg.CARD => { let path = std.hot.box_into_inner<str>(lp.to_u64()); a.on_card(wp.to_u32(), path) },
+        kova.msg.OUTCOME => { let o = std.hot.box_into_inner<kova.gallery.Outcome>(lp.to_u64()); if o.problem { a.note("Kova Screen", o.text) } },
+        kova.msg.PLACE => {
+            a.settings.window = std.hot.box_into_inner<kova.settings.Place>(lp.to_u64())
+            // Losing the window's place is no reason for a message.
+            let _ = kova.files.store(a.ctx.dir, a.settings) ?? ()
+        },
+        kova.msg.UPLOAD => {
+            let (id, path) = std.hot.box_into_inner<(i64, str)>(lp.to_u64())
+            if a.settings.upload.enabled { a.queue(kova.upload.Job { ctx: a.ctx.clone(), settings: a.settings.clone(), path, id }) } else { a.note(kova.t("Nicht hochgeladen", "Not uploaded"), kova.t("Der Upload ist in den Einstellungen ausgeschaltet.", "Uploads are turned off in the settings.")) }
+        },
+        kova.msg.UPLOAD_DONE => {
+            a.uploading = false
+            a.inform(std.hot.box_into_inner<kova.capture.Note>(lp.to_u64()))
+            a.next_upload()
+            a.changed()
+        },
+        kova.msg.NOTE => { let n = std.hot.box_into_inner<kova.capture.Note>(lp.to_u64()); a.queue_note(move n) },
+        kova.msg.PIN => { try { kova.pin.show(a.hwnd, std.hot.box_into_inner<kova.pixels.Bitmap>(lp.to_u64()), a.look, a.animated())? } catch { kova.Fault { text } => a.note("Kova Screen", text) } },
+        kova.msg.SETTINGS => a.apply(std.hot.box_into_inner<kova.settings.Settings>(lp.to_u64())),
+        kova.msg.WINDOW_GONE => {
+            if a.panel == wp { a.panel = 0 }
+            if !a.settings.general.keep_in_tray { a.act(.Exit) }
+            let _ = kova.win.W.trim_memory(~0u64, ~0u64, ~0u64)
+        },
+        kova.win.WM_SETTINGCHANGE => { if a.settings.general.theme is .System { a.report("") }; return .Default },
+        kova.msg.HOTKEYS => { if wp == 1 { a.unbind_hotkeys() } else { a.bind_hotkeys() } },
+        kova.win.WM_TIMER => match wp {
+            DELAY_TIMER => {
+                let _ = kova.win.W.kill_timer(a.hwnd, DELAY_TIMER)
+                let what = a.delayed
+                a.delayed = .None
+                a.capture(what)
+            },
+            TRAY_TIMER => a.show_tray(),
+            _ => {},
+        },
+        kova.win.WM_CLOSE => return .Close,
+        kova.win.WM_DESTROY => {
+            a.unbind_hotkeys()
+            kova.tray.remove(a.hwnd)
+            kova.win.W.quit(0)
+        },
+        _ => return .Default,
+    }
+    .Value { v: 0 }
+}
+
+priv fn App.done(mut a: App, move d: kova.capture.Done) needs { Os, std.sys.Env, std.Unsafe } {
+    let kova.capture.Done { note, upload } = move d
+    a.inform(note)
+    if move upload is .Some(job) { a.queue(move job) }
+    a.changed()
+}
+
+priv fn App.changed(a: App) needs { Os } { if a.panel != 0 { let _ = kova.win.W.post(a.panel, kova.msg.CHANGED, 0, 0) } }
+
+priv fn App.queue(mut a: App, move job: kova.upload.Job) needs { Os, std.sys.Env, std.Unsafe } {
+    if a.uploads.len() >= 8 { a.note(kova.t("Nicht hochgeladen", "Not uploaded"), kova.t("Acht Dateien warten schon. Deine Datei ist gespeichert, lade sie später im Verlauf hoch.", "Eight files are already waiting. Your file is saved; upload it later from the history.")); return }
+    a.uploads.push(move job)
+    a.next_upload()
+}
+
+priv fn App.next_upload(mut a: App) needs { Os, std.Unsafe } {
+    if a.uploading || a.uploads.is_empty() { return }
+    let job = a.uploads.remove(0) ?? return
+    a.uploading = kova.upload.start(move job)
+}
+
+/// Moves the state machine, or returns `false` when the event does not fit the current phase.
+priv fn App.go(mut a: App, e: kova.machine.Event) -> bool {
+    let .Some((phase, _)) = kova.machine.step(a.phase, e) else { return false }
+    a.phase = phase
+    true
+}
+
+pub fn App.act(mut a: App, what: Action) needs { Os, kova.win.Com, std.sys.Fs, std.sys.Env, std.Unsafe } {
+    match what {
+        .None => {},
+        .Stop => a.stop(),
+        .Pause => {
+            if !a.go(.TogglePause) { return }
+            let paused = a.phase == .Paused
+            let _ = if paused { kova.win.W.reset_event(a.rec.run) } else { kova.win.W.set_event(a.rec.run) }
+            let _ = kova.win.W.post(a.rec.bar, kova.msg.BAR_STATE, if paused { 1 } else { 0 }, 0)
+        },
+        .History => a.open_panel(kova.panel.HISTORY),
+        .Settings => a.open_panel(0),
+        .Folder => {
+            let dir = kova.files.capture_dir(a.settings)
+            let _ = std.sys.Fs.make_dir_all(dir) ?? ()
+            if !kova.shell.open(dir) { a.note("Kova Screen", kova.t("Der Speicherordner konnte nicht geöffnet werden.", "The folder could not be opened.")) }
+        },
+        .Exit => { a.leaving = true; a.stop(); if a.busy == 0 { let _ = kova.win.W.post(a.hwnd, kova.win.WM_CLOSE, 0, 0) } },
+        _ => {
+            // Any capture hotkey also ends a recording, so nobody has to find the right one.
+            if a.phase is .Recording | .Paused | .Countdown { a.stop(); return }
+            if a.phase != .Idle || a.delayed != .None { return }
+            if a.settings.capture.delay_ms > 0 && !(what is .Mp4 | .Gif) {
+                a.delayed = what
+                let _ = kova.win.W.set_timer(a.hwnd, DELAY_TIMER, a.settings.capture.delay_ms, 0)
+            } else { a.capture(what) }
+        },
+    }
+}
+
+/// Hides the window and starts the capture after the screen was drawn without it.
+priv fn App.start_aside(mut a: App, what: Action) needs { Os, std.Unsafe } {
+    if a.phase != .Idle || a.delayed != .None || a.panel == 0 { return }
+    a.aside = true
+    // Without its fade-out the window is gone with the next frame.
+    let off: u32 = 1
+    let _ = kova.win.W.dwm_set(a.panel, 3, mut off, 4)
+    let _ = kova.win.W.show(a.panel, 0)
+    off = 0
+    let _ = kova.win.W.dwm_set(a.panel, 3, mut off, 4)
+    // The window in front is this one, so the button lets the user click on another.
+    a.delayed = if what is .Window { .Region } else { what }
+    let _ = kova.win.W.set_timer(a.hwnd, DELAY_TIMER, ASIDE_MS + if what is .Mp4 | .Gif { 0 } else { a.settings.capture.delay_ms }, 0)
+}
+
+priv fn App.capture(mut a: App, what: Action) needs { Os, std.sys.Env, std.Unsafe } {
+    match what {
+        .Region | .Mp4 | .Gif => {
+            if !a.go(.Pick) { return }
+            a.purpose = what
+            a.overlay = kova.overlay.open(a.hwnd, kova.msg.PICKED, what != .Region, what == .Region && a.settings.capture.include_cursor, a.last, if what == .Gif { "GIF" } else { "MP4" }, a.look) catch { kova.Fault { text } => { let _ = a.go(.Cancel); a.come_back(); a.note("Kova Screen", text); return } }
+        },
+        .Display => { if kova.screen.monitor_at(kova.screen.cursor()) is .Some(m) { a.shoot(.Area { area: m.area }, m.area) } },
+        .All => { let r = kova.screen.desktop(kova.screen.monitors()); a.shoot(.Area { area: r }, r) },
+        .Window => {
+            let h = kova.win.W.get_foreground()
+            if h == 0 || !kova.screen.is_capturable(h) { a.note("Kova Screen", kova.t("Im Vordergrund ist kein Fenster.", "No window is in front.")); return }
+            a.shoot(.Window { hwnd: h }, kova.screen.frame(h))
+        },
+        .Repeat => {
+            let .Some(r) = a.last else { a.note("Kova Screen", kova.t("Es gibt noch keinen letzten Bereich.", "There is no last region yet.")); return }
+            let part = r.intersect(kova.screen.desktop(kova.screen.monitors()))
+            if part.is_empty() { a.note("Kova Screen", kova.t("Der letzte Bereich liegt auf keinem Monitor mehr.", "The last region is no longer on a display.")); return }
+            a.shoot(.Area { area: part }, part)
+        },
+        _ => {},
+    }
+}
+
+priv fn App.shoot(mut a: App, move source: kova.capture.Source, area: kova.geom.Rect) needs { Os, std.sys.Env, std.Unsafe } {
+    if kova.capture.start(kova.capture.Job { ctx: a.ctx.clone(), settings: a.settings.clone(), source: move source, area }) { a.busy += 1 }
+    else { a.come_back(); a.note(kova.t("Screenshot fehlgeschlagen", "Screenshot failed"), kova.t("Windows hat zu wenig Speicher.", "Windows is out of memory.")) }
+}
+
+priv fn App.picked(mut a: App, raw: u64) needs { Os, std.sys.Env, std.Unsafe } {
+    let p = kova.overlay.finish(raw)
+    a.overlay = 0
+    match move p {
+        .Cancelled => { let _ = a.go(.Cancel); a.come_back() },
+        .Image { image, area } => { let _ = a.go(.PickedStill); a.last = .Some(area); a.shoot(.Ready { image: move image }, area) },
+        .Window { hwnd } => {
+            let area = kova.screen.frame(hwnd)
+            if a.purpose == .Region { let _ = a.go(.PickedStill); a.shoot(.Window { hwnd }, area) } else { a.record(hwnd, area) }
+        },
+        .Region { area } => { a.last = .Some(area); a.record(0, area) },
+        .Display { area } => a.record(0, area),
+    }
+}
+
+/// Prepares a recording of `want` (desktop pixels) and starts it or its countdown.
+priv fn App.record(mut a: App, window: u64, want: kova.geom.Rect) needs { Os, std.sys.Env, std.Unsafe } {
+    let gif = a.purpose == .Gif
+    let mons = kova.screen.monitors()
+    let .Some((at, area, clipped)) = kova.recorder.plan(want, [m.area for m in mons], gif) else {
+        let _ = a.go(.Cancel)
+        a.come_back()
+        a.note(kova.t("Aufnahme fehlgeschlagen", "Recording failed"), kova.t("Der Bereich ist zu klein oder auf keinem Monitor.", "The area is too small or not on any display."))
+        return
+    }
+    let m = mons[at]
+    // A window is followed wherever it goes, so its own size counts and an outline would stay behind.
+    let whole = kova.geom.Rect.new(0, 0, want.w, want.h)
+    let part = if window == 0 { area.offset(-m.area.x, -m.area.y) } else if gif { whole } else { kova.select.even(whole) }
+    let wait = a.settings.recording.countdown_secs
+    let _ = a.go(.PickedRecording { countdown: wait > 0 })
+    let (bar, seen) = kova.bar.show(a.hwnd, m, a.look, a.animated(), wait, "${if gif { "GIF" } else { "MP4" }} · ${part.w} × ${part.h} · ${if gif { a.settings.recording.gif_fps } else { a.settings.recording.mp4_fps }} FPS", !a.settings.recording.show_controls)
+    a.rec = Rec {
+        bar, edge: if window == 0 && area != m.area { kova.bar.outline(area) } else { 0 },
+        stop: kova.win.W.create_event(0, 1, 0, 0), run: kova.win.W.create_event(0, 1, 1, 0),
+    }
+    a.job = .Some(kova.recorder.Job {
+        ctx: a.ctx.clone(), settings: a.settings.clone(), gif, window, monitor: m.handle, area: part, clipped: clipped && window == 0,
+        stop: a.rec.stop, run: a.rec.run, bar, bar_visible: seen,
+    })
+    if wait == 0 { a.roll() }
+}
+
+priv fn App.roll(mut a: App) needs { Os, std.sys.Env, std.Unsafe } {
+    let job = std.mem.take(mut a.job) ?? return
+    a.rec.thread = kova.recorder.start(move job)
+    if a.rec.thread == 0 {
+        let _ = a.go(.Ended)
+        a.clear_recording()
+        a.come_back()
+        a.note(kova.t("Aufnahme fehlgeschlagen", "Recording failed"), kova.t("Windows hat zu wenig Speicher.", "Windows is out of memory."))
+        return
+    }
+    a.busy += 1
+    a.show_tray()
+}
+
+/// Ends a recording or its countdown.
+priv fn App.stop(mut a: App) needs { Os, std.Unsafe } {
+    let counting = a.phase == .Countdown
+    if a.phase == .Selecting || !a.go(.Stop) { return }
+    if counting { a.clear_recording(); a.come_back(); return }
+    let _ = kova.win.W.set_event(a.rec.stop)
+    let _ = kova.win.W.post(a.rec.bar, kova.msg.BAR_STATE, 2, 0)
+}
+
+priv fn App.clear_recording(mut a: App) needs { Os } {
+    for h in [a.rec.bar, a.rec.edge] { if h != 0 { let _ = kova.win.W.destroy_window(h) } }
+    for h in [a.rec.stop, a.rec.run, a.rec.thread] { if h != 0 { let _ = kova.win.W.close(h) } }
+    a.rec = Rec {}
+    a.job = .None
+    a.show_tray()
+}

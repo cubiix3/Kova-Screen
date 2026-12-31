@@ -1,0 +1,26 @@
+/// German and English texts. Windows keeps the chosen language per process, so its own dialogs follow it too.
+namespace kova
+
+pub fn german() -> bool needs { kova.win.W } { kova.win.W.ui_language() & 0x3ff == 7 }
+pub fn t(de: str, en: str) -> str needs { kova.win.W } { if german() { de.clone() } else { en.clone() } }
+
+pub fn use_language(l: kova.settings.Language) needs { kova.win.W } {
+    let name = match l { .System => "", .German => "de-DE", .English => "en-US" }
+    let list: Vec<u16> = std.sys.utf8_to_utf16_nul(name)
+    list.push(0)
+    let n: u32 = 0
+    let _ = kova.win.W.prefer_language(8, list, mut n)
+}
+
+/// What is printed on the key. Settings keep the English names.
+pub fn keycap(name: str) -> str needs { kova.win.W } {
+    let n = name.trim().clone()
+    for (key, arrow) in [("Left", "←"), ("Up", "↑"), ("Right", "→"), ("Down", "↓")] { if n == key { return arrow.clone() } }
+    if !german() { return n }
+    for (en, de) in [("Ctrl", "Strg"), ("Shift", "Umschalt"), ("PrintScreen", "Druck"), ("Delete", "Entf"), ("Insert", "Einfg"), ("Home", "Pos1"), ("End", "Ende"), ("PageUp", "Bild auf"), ("PageDown", "Bild ab"), ("Space", "Leertaste"), ("Escape", "Esc"), ("Backspace", "Rücktaste")] {
+        if n == en { return de.clone() }
+    }
+    n
+}
+/// A whole combination as text, for menus.
+pub fn combo(text: str) -> str needs { kova.win.W } { std.text.join([keycap(p) for p in text.split("+")], "+") }

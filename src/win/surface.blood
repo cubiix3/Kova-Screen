@@ -1,0 +1,73 @@
+/// 32-bit drawing surfaces: GDI draws into them, pixel kernels run on the same memory without a copy.
+namespace kova.win
+
+@derive(Copy) pub struct Surface { pub dc: u64, pub bmp: u64, priv old: u64, pub bits: u64, pub w: i32, pub h: i32 }
+
+pub fn Surface.new(w: i32, h: i32) -> Surface needs { W } fails { kova.Fault } {
+    let dc = W.create_dc(0)
+    let bits: u64 = 0
+    let bmp = W.create_dib(dc, BitmapInfo { size: 40, w, h: -h, planes: 1, bits: 32, comp: 0, image: 0, xp: 0, yp: 0, used: 0, imp: 0, col: 0 }, 0, mut bits, 0, 0)
+    if dc == 0 || bmp == 0 || bits == 0 {
+        if bmp != 0 { let _ = W.delete_object(bmp) }
+        if dc != 0 { let _ = W.delete_dc(dc) }
+        fail kova.Fault { text: kova.t("Windows hat keinen Speicher für ein Bild mit ${w} × ${h} Pixeln.", "Windows has no memory for a picture of ${w} × ${h} pixels.") }
+    }
+    Surface { dc, bmp, old: W.select(dc, bmp), bits, w, h }
+}
+
+pub fn Surface.free(s: Surface) needs { W } {
+    let _ = W.select(s.dc, s.old)
+    let _ = W.delete_object(s.bmp)
+    let _ = W.delete_dc(s.dc)
+}
+
+/// Gives up the drawing context and returns the bitmap, which the caller deletes.
+pub fn Surface.keep_bitmap(s: Surface) -> u64 needs { W } {
+    let _ = W.gdi_flush()
+    let _ = W.select(s.dc, s.old)
+    let _ = W.delete_dc(s.dc)
+    s.bmp
+}
+
+pub fn Surface.pixel(s: Surface, x: i32, y: i32) -> u32 needs { std.Unsafe } {
+    if x < 0 || y < 0 || x >= s.w || y >= s.h { return 0 }
+    std.ffi.Ptr.from_raw<u32>(s.at(x, y)).read()
+}
+
+pub fn Surface.at(s: Surface, x: i32, y: i32) -> u64 { s.bits + (y.to_u64() * s.w.to_u64() + x.to_u64()) * 4 }
+
+/// Copies `area` (surface coordinates) into an image.
+pub fn Surface.crop(s: Surface, area: kova.geom.Rect) -> kova.pixels.Bitmap needs { W } {
+    let r = area.intersect(kova.geom.Rect.new(0, 0, s.w, s.h))
+    let line = r.w.to_u64() * 4
+    let px: Vec<u8> = Vec.filled(line * r.h.to_u64(), 0u8)
+    let _ = W.gdi_flush()
+    for y in 0..r.h { let _ = W.copy_bytes_out(mut px[y.to_u64() * line..(y.to_u64() + 1) * line], s.at(r.x, r.y + y), line) }
+    kova.pixels.Bitmap { w: r.w.to_u32(), h: r.h.to_u32(), px }
+}
+
+/// Which loop `Surface.transfer` runs over the pixels.
+@derive(Copy, Eq) pub enum Mode { Plain, Dim }
+
+@c_fn("kova_copy_rect") pub fn copy_rect(src: [u32], mut dst: [u32], sw: u64, dw: u64, w: u64, h: u64) {
+    for y in 0..h { let _ = std.slice.copy_from(mut dst[y * dw..y * dw + w], src[y * sw..y * sw + w]) }
+}
+@c_fn("kova_dim_rect") pub fn dim_rect(src: [u32], mut dst: [u32], sw: u64, dw: u64, w: u64, h: u64) {
+    for y in 0..h { kova.pixels.dim(src[y * sw..y * sw + w], mut dst[y * dw..y * dw + w]) }
+}
+@c_fn("kova_opaque") pub fn opaque(mut px: [u32]) { kova.pixels.opaque(mut px) }
+
+extern service Kernels {
+    @c_symbol("kova_copy_rect") fn copy_rect() -> std.ffi.CFn<u64>;
+    @c_symbol("kova_dim_rect") fn dim_rect() -> std.ffi.CFn<u64>;
+    @c_symbol("kova_opaque") fn opaque() -> std.ffi.CFn<u64>;
+}
+
+/// Writes `area` of `src` to `(x, y)` of `dst`. The caller keeps both rectangles inside their surfaces.
+pub fn Surface.transfer(src: Surface, area: kova.geom.Rect, dst: Surface, x: i32, y: i32, mode: Mode) needs { Com, Kernels } {
+    if area.is_empty() { return }
+    let (w, h) = (area.w.to_u64(), area.h.to_u64())
+    let (sw, dw) = (src.w.to_u64(), dst.w.to_u64())
+    let f = match mode { .Plain => Kernels.copy_rect(), .Dim => Kernels.dim_rect() }
+    Com.rect_fill(f.raw(), src.at(area.x, area.y), (h - 1) * sw + w, dst.at(x, y), (h - 1) * dw + w, sw, dw, w, h)
+}

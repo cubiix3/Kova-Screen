@@ -1,0 +1,106 @@
+{
+ "conditions": "2026-12-31, two displays: 3440x1440 at 100 % and 2160x3840 at 150 %; Ryzen 9 9950X3D, RTX 4080 SUPER, Windows 11; times in ms as median / P95 / P99, memory in MiB",
+ "app": {
+  "start until ready": "14.0 / 20.7 / 20.7 (n=19)",
+  "tray idle CPU over 15 s, ms": 0.0,
+  "tray idle, never opened": {
+   "ws": 10.3,
+   "private": 8.1,
+   "peak": 10.3,
+   "handles": 151,
+   "gdi": 10,
+   "user": 5,
+   "cpu": 0.015625,
+   "threads": 4
+  },
+  "selector visible": "50.2 / 59.7 / 60.1 (n=25)",
+  "region file after release": "11.8 / 14.3 / 14.8 (n=25)",
+  "selector, one mouse move incl. redraw": "1.8 / 2.4 / 2.8 (n=200)",
+  "settings open until painted": "31.4 / 40.6 / 40.7 (n=25)",
+  "history open until painted": "28.0 / 32.1 / 39.1 (n=25)",
+  "page switch": "13.8 / 33.4 / 40.9 (n=60)",
+  "settings open": {
+   "ws": 6.3,
+   "private": 13.4,
+   "peak": 136.0,
+   "handles": 373,
+   "gdi": 35,
+   "user": 33,
+   "cpu": 5.6875,
+   "threads": 8
+  },
+  "settings open idle CPU over 5 s, ms": 0.0,
+  "tray after use": {
+   "ws": 0.2,
+   "private": 13.4,
+   "peak": 136.0,
+   "handles": 373,
+   "gdi": 22,
+   "user": 14,
+   "cpu": 5.6875,
+   "threads": 8
+  }
+ },
+ "recording 1280x720, software encoder": {
+  "mp4": {
+   "ws": [
+    122.6,
+    182.7
+   ],
+   "private": [
+    196.4,
+    206.1
+   ],
+   "cpu": [
+    0.56,
+    0.88
+   ],
+   "frames": [
+    1280,
+    720,
+    "30/1",
+    57
+   ]
+  },
+  "after": {
+   "ws": 3.0,
+   "private": 39.1,
+   "peak": 183.0,
+   "handles": 623,
+   "gdi": 18,
+   "user": 14,
+   "cpu": 5.453125,
+   "threads": 29
+  },
+  "gif": {
+   "ws": [
+    52.7,
+    121.6
+   ],
+   "private": [
+    79.1,
+    85.7
+   ],
+   "cpu": [
+    0.12,
+    0.28
+   ],
+   "frames": [
+    1280,
+    720,
+    "25/2",
+    23
+   ]
+  }
+ },
+ "recording before the thread limit": {
+  "mp4 working set": [
+   330.8,
+   348.3
+  ],
+  "mp4 private": [
+   400.5,
+   410.3
+  ]
+ }
+}

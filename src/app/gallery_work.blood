@@ -1,0 +1,115 @@
+/// File, database and network work of the gallery, off the UI thread.
+namespace kova.gallery
+
+@derive(Copy, Eq) pub enum Act { List, Thumbs, CopyImage, CopyFile, Pin, Delete, DeleteOnline, Forget, CleanUp, Rename }
+
+/// `here`: 0 not checked yet, 1 the file exists, 2 it is gone. `ms` is the length of a video.
+pub struct Item { pub e: kova.history.Entry, pub here: u8 = 0, pub ms: u64 = 0, pub picked: bool = false }
+pub struct Outcome { pub text: str, pub problem: bool, pub reload: bool }
+pub struct Thumb { pub id: i64, pub bmp: u64, pub here: bool, pub ms: u64 }
+/// One capture a task works on.
+pub struct Target { pub id: i64, pub path: str, pub link: str, pub uploaded: bool, pub video: bool }
+/// Thumbnails fit `w` x `h`. `round` is compared with the id of the `shelf` window: another value means the rows are out of view.
+pub struct Task { pub act: Act, pub ctx: kova.capture.Ctx, pub view: u64, pub shelf: u64, pub round: u64, pub on: Vec<Target>, pub name: str, pub w: i32, pub h: i32 }
+
+shareable extern service Threads { @c_symbol("kova_gallery_thread") fn run() -> std.ffi.CFn<u64>; }
+
+pub fn start(move t: Task) -> bool needs { kova.win.W, Threads } {
+    let raw = std.hot.box_new_shared<Task>(move t)
+    if kova.win.spawn(Threads.run(), raw) { return true }
+    std.hot.box_drop<Task>(raw)
+    false
+}
+
+@c_fn("kova_gallery_thread") pub fn thread(raw: u64) -> u32 {
+    provide { std.sys.Host, kova.win.W, kova.history.Sql, kova.http.Net, kova.item.Ole } { provide { std.Unsafe, kova.win.Com } {
+        let t = std.hot.box_into_inner<Task>(raw)
+        match t.act {
+            .List => {
+                let items = try { list(t)? } catch { kova.Fault { .. } => [] }
+                let box = std.hot.box_new_shared<Vec<Item>>(move items)
+                if kova.win.W.post(t.view, kova.msg.LISTED, 0, box.to_i64()) == 0 { std.hot.box_drop<Vec<Item>>(box) }
+            },
+            .Thumbs => {
+                let ready = kova.item.Ole.init(0, 2) >= 0
+                for one in t.on {
+                    if kova.win.W.get_long(t.shelf, -12) != t.round { break }
+                    let here = std.sys.Fs.exists(one.path) ?? false
+                    let bmp = if here { kova.item.thumbnail(one.path, t.w, t.h) } else { 0 }
+                    let box = std.hot.box_new_shared<Thumb>(Thumb { id: one.id, bmp, here, ms: if here && one.video { kova.item.duration(one.path) } else { 0 } })
+                    if kova.win.W.post(t.view, kova.msg.THUMB, 0, box.to_i64()) == 0 { std.hot.box_drop<Thumb>(box); if bmp != 0 { let _ = kova.win.W.delete_object(bmp) }; break }
+                }
+                if ready { kova.item.Ole.uninit() }
+                let _ = kova.win.W.post(t.view, kova.msg.THUMBS_DONE, 0, 0)
+            },
+            _ => {
+                let out = try { Outcome { text: work(t)?, problem: false, reload: !(t.act is .CopyImage | .CopyFile | .Pin) } } catch { kova.Fault { text } => Outcome { text, problem: true, reload: true } }
+                let box = std.hot.box_new_shared<Outcome>(move out)
+                if kova.win.W.post(t.view, kova.msg.OUTCOME, 0, box.to_i64()) == 0 { std.hot.box_drop<Outcome>(box) }
+            },
+        }
+    } }
+    0
+}
+
+priv fn list(t: Task) -> Vec<Item> needs { kova.win.W, kova.history.Sql } fails { kova.Fault } {
+    let db = kova.history.Db.open("${t.ctx.dir}\\history.db")?
+    let rows = db.recent(kova.history.MAX_ROWS) ?? []
+    db.close()
+    let out: Vec<Item> = []
+    for e in move rows { out.push(Item { e: move e }) }
+    out
+}
+
+priv fn read(path: str) -> kova.pixels.Bitmap needs { kova.win.W, std.sys.Fs } fails { kova.Fault } {
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail kova.Fault { text: kova.t("Die Datei konnte nicht gelesen werden: ${kova.files.reason(kind)}.", "The file could not be read: ${kova.files.reason(kind)}.") } }
+    kova.media.decode(data)?
+}
+
+priv fn work(t: Task) -> str needs { kova.win.W, kova.win.Com, kova.history.Sql, kova.http.Net, kova.item.Ole, std.sys.Fs, std.Unsafe } fails { kova.Fault } {
+    let many = t.on.len() > 1
+    match t.act {
+        .CopyImage => {
+            let image = read(t.on[0].path)?
+            kova.clipboard.set_image(t.ctx.main, image, kova.media.png(image), "")?
+            return kova.t("Bild kopiert.", "Image copied.")
+        },
+        .CopyFile => { kova.clipboard.set_files(t.ctx.main, [o.path.clone() for o in t.on])?; return if many { kova.t("${t.on.len()} Dateien kopiert.", "${t.on.len()} files copied.") } else { kova.t("Datei kopiert.", "File copied.") } },
+        .Pin => {
+            for o in t.on {
+                let box = std.hot.box_new_shared<kova.pixels.Bitmap>(read(o.path)?)
+                if kova.win.W.post(t.ctx.main, kova.msg.PIN, 0, box.to_i64()) == 0 { std.hot.box_drop<kova.pixels.Bitmap>(box) }
+            }
+            return ""
+        },
+        .DeleteOnline => {
+            if !kova.vgy.delete_ok(t.on[0].link) { fail kova.Fault { text: kova.t("Der Löschlink dieses Uploads ist ungültig.", "The deletion link of this upload is not valid.") } }
+            let (status, _) = kova.http.call("GET", t.on[0].link, "", [], 30)?
+            if status < 200 || status >= 400 { fail kova.Fault { text: kova.t("vgy.me hat das Löschen abgelehnt (HTTP $status).", "vgy.me refused the deletion (HTTP $status).") } }
+        },
+        .Delete => { if !kova.item.recycle([o.path.clone() for o in t.on]) { fail kova.Fault { text: kova.t("Nicht alle Dateien konnten in den Papierkorb verschoben werden.", "Not all files could be moved to the Recycle Bin.") } } },
+        _ => {},
+    }
+    let path = ""
+    if t.act is .Rename {
+        let (old, name) = (t.on[0].path.clone(), t.name.clone())
+        path = "${old[0..std.text.rfind(old, "\\") ?? 0]}\\$name"
+        if kova.win.W.move_file(kova.win.wide(old), kova.win.wide(path)) == 0 { fail kova.Fault { text: kova.t("$name ist schon vergeben oder nicht erlaubt.", "$name is taken or not allowed.") } }
+    }
+    let db = kova.history.Db.open("${t.ctx.dir}\\history.db")?
+    let text = try { match t.act {
+        .DeleteOnline => { db.clear_upload(t.on[0].id)?; kova.t("Online-Kopie gelöscht.", "Online copy deleted.") },
+        .CleanUp => { let n = db.forget_missing()?; if n == 0 { kova.t("Alle Dateien sind noch da.", "All files are still there.") } else { kova.t("Fehlende Einträge entfernt: $n", "Missing entries removed: $n") } },
+        .Rename => { db.rename(t.on[0].id, path)?; kova.t("Umbenannt.", "Renamed.") },
+        _ => {
+            let kept = false
+            // The row of an uploaded file holds the only deletion link.
+            for o in t.on { if t.act is .Delete && o.uploaded { kept = true } else { db.remove(o.id)? } }
+            if t.act is .Forget { kova.t("Aus dem Verlauf entfernt.", "Removed from the history.") }
+            else if kept { kova.t("Im Papierkorb. Die Online-Kopie bleibt.", "In the Recycle Bin. The online copy stays.") }
+            else { kova.t("In den Papierkorb verschoben.", "Moved to the Recycle Bin.") }
+        },
+    } } catch { kova.Fault { text } => { db.close(); fail kova.Fault { text } } }
+    db.close()
+    text
+}

@@ -1,0 +1,207 @@
+/// Installing and removing, per user and without administrator rights.
+/// `/S` works silently, `/D=folder` and `/N=name` choose another place and entry. Exit codes: 0 done, 1 failed, 2 cancelled.
+namespace kova.setup
+
+priv const WIDE: i32 = 520
+priv const HIGH: i32 = 226
+priv const PAD: i32 = 24
+
+// Buttons. 1 and 2 are what Enter and Esc send.
+priv const INSTALL: u32 = 11
+priv const FOLDER: u32 = 12
+priv const CLOSE: u32 = 13
+priv const START: u32 = 14
+priv const REMOVE: u32 = 15
+/// A click, posted so that the button is done with it before the next step replaces it.
+priv const CLICKED: u32 = 0x0401
+
+enum Step { Install, Remove, Tell { title: str, body: str } }
+
+struct View { hwnd: u64, target: Target, payload: Option<Payload>, app: Vec<u8>, style: u64, logo: u64, title: str = "", body: str = "", code: u8 = 2 }
+
+shareable extern service Proc { @c_symbol("kova_setup_proc") fn proc() -> std.ffi.CFn<u64>; }
+/// Everything setup calls; the app's main function provides it as well.
+pub layer All = { Os, Proc, kova.ui.Ctl }
+
+/// Installs or removes when this program was started for that. `None` means: run the app.
+pub fn run(args: Vec<str>) -> Option<u8> needs { All, kova.win.Com, std.sys.Fs, std.sys.Env, std.Unsafe } {
+    let me = kova.shell.exe_path()
+    let removing = false
+    for a in args { if a == "--uninstall" { removing = true } }
+    if !removing && !is_setup(me) { return .None }
+    let _ = kova.item.Ole.init(0, 2)
+    let (silent, dir, name): (bool, str, str) = (false, "", PRODUCT.clone())
+    for a in args {
+        let key = std.text.ascii_lower_str(a)
+        if key == "/s" { silent = true }
+        if key.starts_with("/d=") { dir = a[3..a.len()].clone() }
+        if key.starts_with("/n=") { name = a[3..a.len()].clone() }
+    }
+    if removing && dir.is_empty() {
+        // A running program cannot delete itself, so a copy outside the folder does it.
+        let t = Target { dir: me[0..me.len() - kova.history.file_name(me).len() - 1].clone(), name }
+        if !silent && window(t.clone(), .None, [], .Remove) != 0 { return .Some(2) }
+        return .Some(if hand_over(me, t, silent) { 0 } else { 1 })
+    }
+    if dir.is_empty() { dir = usual_dir(name) }
+    let t = Target { dir, name }
+    if removing {
+        let problem = try { remove(t)?; "" } catch { kova.Fault { text } => text }
+        if silent { return .Some(if problem.is_empty() { 0 } else { 1 }) }
+        return .Some(window(t.clone(), .None, [], .Tell { title: if problem.is_empty() { kova.t("Kova Screen ist entfernt", "Kova Screen is removed") } else { kova.t("Entfernen nicht möglich", "Removal failed") }, body: problem }))
+    }
+    let all = std.sys.Fs.read(me) catch { std.sys.IoError { .. } => [] }
+    let .Some(p) = unpack(all) else {
+        if !silent { let _ = window(t.clone(), .None, [], .Tell { title: kova.t("Das Setup ist beschädigt", "The setup is damaged"), body: kova.t("Lade die Datei bitte noch einmal herunter.", "Please download the file again.") }) }
+        return .Some(1)
+    }
+    let app = all.slice(0, p.start)
+    if silent { return .Some(try { install(t, p, app)?; 0u8 } catch { kova.Fault { .. } => 1 }) }
+    .Some(window(t.clone(), .Some(move p), move app, .Install))
+}
+
+priv fn hand_over(me: str, t: Target, silent: bool) -> bool needs { Os, std.sys.Fs, std.sys.Env } {
+    let copy_path = "${std.sys.Env.var("TEMP") ?? t.dir}\\kova-screen-uninstall.exe"
+    let ok = try { std.sys.Fs.write_atomic(copy_path, std.sys.Fs.read(me)?)?; true } catch { std.sys.IoError { .. } => false }
+    let args = "--uninstall \"/D=${t.dir}\" \"/N=${t.name}\"${if silent { " /S" } else { "" }}"
+    ok && kova.shell.Sh.execute(0, kova.win.wide("open"), kova.win.wide(copy_path), kova.win.wide(args), 0, 1) > 32
+}
+
+/// Shows the window until it is closed and returns the exit code.
+priv fn window(move t: Target, move payload: Option<Payload>, move app: Vec<u8>, step: Step) -> u8 needs { All, kova.win.Com, std.Unsafe } {
+    kova.win.register("KovaSetup", Proc.proc(), 32512, 0)
+    let m = kova.screen.monitor_at(kova.screen.cursor()) ?? return 1
+    let look = kova.theme.pick(.System)
+    let style = kova.ui.style(look, m.dpi, true)
+    let px = kova.ui.get(style).fonts
+    let n = px.px(48)
+    let raw = std.hot.box_new<View>(View { hwnd: 0, target: t, payload: move payload, app: move app, style, logo: kova.win.W.load_image(kova.win.W.get_module(0), 1, 1, n, n, 0) })
+    // The size is that of the client area; the caption comes on top.
+    let frame = kova.win.Edges { l: 0, t: 0, r: px.px(WIDE), b: px.px(HIGH) }
+    let _ = kova.win.W.adjust_rect(mut frame, 0x00C80000, 0, 0x00010000, m.dpi)
+    let (w, h) = (frame.r - frame.l, frame.b - frame.t)
+    let hwnd = kova.win.open("KovaSetup", "Kova Screen", 0x00010000, 0x02C80000, kova.geom.Rect.new(m.work.x + (m.work.w - w) / 2, m.work.y + (m.work.h - h) / 2, w, h), 0, raw)
+    if hwnd == 0 { return 1 }
+    kova.theme.apply(hwnd, look)
+    let v = std.hot.box_take<View>(raw)
+    v.hwnd = hwnd
+    match step {
+        .Install => v.offer(),
+        .Remove => v.turn(kova.t("Kova Screen entfernen?", "Remove Kova Screen?"), kova.t("Screenshots, Aufnahmen, Verlauf und Einstellungen bleiben erhalten.", "Screenshots, recordings, history and settings are kept."), [(kova.ui.PRIMARY, REMOVE, kova.t("Entfernen", "Remove")), (kova.ui.BUTTON, CLOSE, kova.t("Abbrechen", "Cancel"))]),
+        .Tell { title, body } => { v.code = if body.is_empty() { 0 } else { 1 }; v.turn(title, body, [(kova.ui.PRIMARY, CLOSE, kova.t("Schließen", "Close"))]) },
+    }
+    std.hot.box_put<View>(raw, move v)
+    let _ = kova.win.W.show(hwnd, 5)
+    kova.win.focus(hwnd)
+    if kova.win.W.related(hwnd, 5) != 0 { let _ = kova.win.W.set_focus(kova.win.W.related(hwnd, 5)) }
+    let msg = kova.win.Msg { hwnd: 0, message: 0, pad: 0, wp: 0, lp: 0, time: 0, x: 0, y: 0, pad2: 0 }
+    while kova.win.W.is_window(hwnd) != 0 && kova.win.W.get_message(mut msg, 0, 0, 0) > 0 {
+        if kova.win.W.dialog_message(hwnd, msg) != 0 { continue }
+        let _ = kova.win.W.translate(msg)
+        let _ = kova.win.W.dispatch(msg)
+    }
+    let done = std.hot.box_into_inner<View>(raw)
+    kova.ui.drop_style(style)
+    let _ = kova.win.W.destroy_icon(done.logo)
+    done.code
+}
+
+/// Shows another step: its texts and its buttons, right-aligned with the main one first.
+priv fn View.turn(mut v: View, title: str, body: str, buttons: Vec<(u32, u32, str)>) needs { All, kova.win.Com, std.Unsafe } {
+    let old = kova.win.W.related(v.hwnd, 5)
+    while old != 0 { let _ = kova.win.W.destroy_window(old); old = kova.win.W.related(v.hwnd, 5) }
+    v.title = title.clone()
+    v.body = body.clone()
+    let f = kova.ui.get(v.style).fonts
+    let dc = kova.win.W.get_dc(v.hwnd)
+    let widths: Vec<i32> = []
+    let x = f.px(WIDE - PAD)
+    for (_, _, name) in buttons { let (w, _) = kova.win.measure(dc, name, f.body, 0); widths.push(kova.geom.max(w + f.px(36), f.px(104))); x -= kova.geom.max(w + f.px(36), f.px(104)) + f.px(8) }
+    let _ = kova.win.W.release_dc(v.hwnd, dc)
+    x += f.px(8)
+    let i: u64 = 0
+    for (kind, n, name) in buttons {
+        let _ = kova.ui.add(v.hwnd, v.style, kind, n, 0, name, false, kova.geom.Rect.new(x, f.px(HIGH - PAD - 36), widths[i], f.px(36)))
+        x += widths[i] + f.px(8)
+        i += 1
+    }
+    let first = kova.win.W.related(v.hwnd, 5)
+    if first != 0 { let _ = kova.win.W.set_focus(first) }
+    let _ = kova.win.W.invalidate_all(v.hwnd, 0, 0)
+}
+
+priv fn View.offer(mut v: View) needs { All, kova.win.Com, std.Unsafe } {
+    let now = v.target.version()
+    let line = if now.is_empty() { "" } else { kova.t("\nErsetzt Version $now.", "\nReplaces version $now.") }
+    let body = "${v.target.dir}$line"
+    v.turn(kova.t("Kova Screen ${kova.VERSION} installieren", "Install Kova Screen ${kova.VERSION}"), body, [(kova.ui.PRIMARY, INSTALL, kova.t("Installieren", "Install")), (kova.ui.BUTTON, FOLDER, kova.t("Ordner ändern", "Change folder")), (kova.ui.BUTTON, CLOSE, kova.t("Abbrechen", "Cancel"))])
+}
+
+priv fn View.install(mut v: View) needs { All, kova.win.Com, std.sys.Fs, std.Unsafe } {
+    let .Some(p) = v.payload else { return }
+    let problem = try { install(v.target, p, v.app)?; "" } catch { kova.Fault { text } => text }
+    if problem.is_empty() {
+        v.code = 0
+        v.turn(kova.t("Kova Screen ist installiert", "Kova Screen is installed"), kova.t("Im Startmenü und nach dem Start als Symbol im Infobereich der Taskleiste.", "Find it in the Start menu and, once started, in the notification area."), [(kova.ui.PRIMARY, START, kova.t("Starten", "Start")), (kova.ui.BUTTON, CLOSE, kova.t("Schließen", "Close"))])
+    } else {
+        v.code = 1
+        v.turn(kova.t("Installation nicht möglich", "Installation failed"), problem, [(kova.ui.PRIMARY, INSTALL, kova.t("Erneut versuchen", "Try again")), (kova.ui.BUTTON, CLOSE, kova.t("Abbrechen", "Cancel"))])
+    }
+}
+
+@c_fn("kova_setup_proc")
+pub fn proc(h: u64, m: u32, wp: u64, lp: i64) -> i64 {
+    provide { std.sys.Host, All } { provide { std.Unsafe, kova.win.Com } {
+        if m == kova.win.WM_DRAWITEM { kova.ui.draw(kova.ui.item(lp)); return 1 }
+        let raw = kova.win.state_of(h, m, lp)
+        if raw == 0 { return kova.win.W.def_proc(h, m, wp, lp) }
+        match m {
+            kova.win.WM_COMMAND => {
+                let n = (wp & 0xfff).to_u32()
+                if n == 1 { let _ = kova.win.W.send(kova.win.W.get_focus(), 0xF5, 0, 0) }
+                else if n == 2 { let _ = kova.win.W.post(h, CLICKED, CLOSE.to_u64(), 0) }
+                else if wp >> 16 == 0 { let _ = kova.win.W.post(h, CLICKED, n.to_u64(), 0) }
+                return 0
+            },
+            CLICKED => {
+                let n = wp.to_u32()
+                // The dialog runs its own message loop, so the state must be free meanwhile.
+                let picked = if n == FOLDER { kova.item.choose_folder(h, kova.t("Ordner für Kova Screen", "Folder for Kova Screen"), std.hot.try_with_box<View, str>(raw) { v => v.target.dir.clone() } ?? "") } else { Option<str>.None }
+                let .Some(v) = std.hot.try_box_take<View>(raw) else { return 0 }
+                match n {
+                    INSTALL => v.install(),
+                    FOLDER => { if picked is .Some(at) { v.target.dir = if kova.history.file_name(at) == v.target.name { at.clone() } else { "$at${if at.ends_with("\\") { "" } else { "\\" }}${v.target.name}" }; v.offer() } },
+                    REMOVE => v.code = 0,
+                    START => { let _ = kova.shell.open(v.target.exe()) },
+                    _ => {},
+                }
+                std.hot.box_put<View>(raw, move v)
+                if n == REMOVE || n == START || n == CLOSE { let _ = kova.win.W.destroy_window(h) }
+                return 0
+            },
+            kova.win.WM_ERASEBKGND => return 1,
+            kova.win.WM_PAINT => {
+                let .Some(v) = std.hot.try_box_take<View>(raw) else { return kova.win.while_busy(h, m, wp, lp) }
+                v.paint()
+                std.hot.box_put<View>(raw, move v)
+                return 0
+            },
+            kova.win.WM_NCDESTROY => { let _ = kova.win.W.set_long(h, -21, 0); return 0 },
+            _ => {},
+        }
+        kova.win.W.def_proc(h, m, wp, lp)
+    } }
+}
+
+priv fn View.paint(v: View) needs { kova.win.W, std.Unsafe } {
+    let s = kova.ui.get(v.style)
+    let (c, f) = (s.look, s.fonts)
+    kova.win.paint_on(v.hwnd) { b, area =>
+        kova.win.fill(b.dc, area, c.canvas)
+        kova.win.icon_at(b, v.logo, f.px(PAD), f.px(PAD), f.px(48))
+        let left = f.px(PAD + 48 + 18)
+        kova.win.text(b.dc, v.title, kova.geom.Rect.new(left, f.px(PAD - 4), area.w - left - f.px(PAD), f.px(36)), f.title, c.text, kova.win.LEFT)
+        // DT_EDITCONTROL: long paths break inside a word.
+        kova.win.text(b.dc, v.body, kova.geom.Rect.new(left, f.px(PAD + 40), area.w - left - f.px(PAD), f.px(78)), f.hint, c.secondary, kova.win.WRAP | 0x2000)
+    }
+}

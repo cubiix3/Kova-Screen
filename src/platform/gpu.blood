@@ -1,0 +1,255 @@
+/// Windows Graphics Capture: frames of one display or window as GPU textures, copied to memory on demand.
+namespace kova.gpu
+
+shareable extern service Rt {
+    fn init(kind: u32) -> i32 = "RoInitialize";
+    fn uninit() = "RoUninitialize";
+    fn keep_mta(mut cookie: u64) -> i32 = "CoIncrementMTAUsage";
+    fn string(@ptr s: [u16], n: u32, mut out: u64) -> i32 = "WindowsCreateString";
+    fn drop_string(h: u64) -> i32 = "WindowsDeleteString";
+    fn factory(name: u64, @ptr id: [u8], mut out: u64) -> i32 = "RoGetActivationFactory";
+    fn dxgi_factory(@ptr id: [u8], mut out: u64) -> i32 = "CreateDXGIFactory1";
+    fn device(adapter: u64, kind: u32, soft: u64, flags: u32, levels: u64, n: u32, sdk: u32, mut dev: u64, mut level: u32, mut ctx: u64) -> i32 = "D3D11CreateDevice";
+    fn wrap(dxgi: u64, mut out: u64) -> i32 = "CreateDirect3D11DeviceFromDXGIDevice";
+}
+
+pub enum Target { Monitor { handle: u64 }, Window { hwnd: u64 } }
+
+/// An open capture. All members are owned COM references.
+pub struct Feed {
+    pub dev: u64,
+    pub ctx: u64,
+    priv item: u64,
+    priv pool: u64,
+    priv session: u64,
+    priv staging: u64,
+    priv area: kova.geom.Rect,
+    /// The part of `area` that the latest frame filled.
+    pub w: i32,
+    pub h: i32,
+    priv scratch: u64,
+}
+
+/// Mapped pixels: BGRA rows from the top, `pitch` bytes apart.
+@derive(Copy) pub struct View { pub at: u64, pub pitch: u64, pub w: i32, pub h: i32 }
+
+priv const BGRA: u64 = 87
+priv const TEXTURE: str = "6f15aaf2-d208-4e89-9ab4-489535d34f9c"
+
+/// Prepares the calling worker thread. Pair with `leave`.
+pub fn enter() needs { Rt, kova.win.W } {
+    let _ = Rt.init(1)
+    if kova.win.W.module_named(kova.win.wide("GraphicsCapture.dll")) != 0 { return }
+    // Windows keeps capture callbacks running after a session closed. Unloading the DLL or the apartment
+    // under them crashes the process, so both stay (github.com/robmikh/Win32CaptureSample/issues/99).
+    let cookie: u64 = 0
+    let _ = Rt.keep_mta(mut cookie)
+    let _ = kova.win.W.load_library(kova.win.wide("GraphicsCapture.dll"), 0, 0x800)
+}
+pub fn leave() needs { Rt } { Rt.uninit() }
+
+priv fn activation(class: str, id: str) -> u64 needs { Rt } {
+    let (name, out) = (0u64, 0u64)
+    let text = kova.win.wide(class)
+    if Rt.string(text, (text.len() - 1).to_u32(), mut name) < 0 { return 0 }
+    let _ = Rt.factory(name, kova.win.guid(id), mut out)
+    let _ = Rt.drop_string(name)
+    out
+}
+
+/// The adapter that drives a display, and whether the display shows HDR. The caller releases the adapter.
+pub fn adapter_of(monitor: u64) -> (u64, bool) needs { Rt, kova.win.W, kova.win.Com, std.Unsafe } {
+    let factory: u64 = 0
+    if Rt.dxgi_factory(kova.win.guid("770aae78-f26f-4dba-a829-253c83d1b387"), mut factory) < 0 { return (0, false) }
+    let desc = kova.win.block(256)
+    let (found, hdr) = (0u64, false)
+    for a in 0..16u64 {
+        let adapter: u64 = 0
+        if found != 0 || kova.win.Com.o3(kova.win.method(factory, 12), factory, a, mut adapter) < 0 { break }
+        for i in 0..16u64 {
+            let output: u64 = 0
+            if kova.win.Com.o3(kova.win.method(adapter, 7), adapter, i, mut output) < 0 { break }
+            if kova.win.Com.c2(kova.win.method(output, 7), output, desc) >= 0 && kova.win.peek(desc + 88) == monitor {
+                found = adapter
+                let six = kova.win.query(output, "068346e8-aaec-4b84-add7-137f513f77a1")
+                if six != 0 && kova.win.Com.c2(kova.win.method(six, 27), six, desc) >= 0 { hdr = kova.win.peek(desc + 96) >> 32 == 12 }
+                kova.win.drop_com(mut six)
+            }
+            kova.win.drop_com(mut output)
+        }
+        if found == 0 { kova.win.drop_com(mut adapter) }
+    }
+    kova.win.release(desc)
+    kova.win.drop_com(mut factory)
+    (found, hdr)
+}
+
+/// Whether any display under `area` shows HDR.
+pub fn is_hdr(area: kova.geom.Rect) -> bool needs { Rt, kova.win.W, kova.win.Com, std.Unsafe } {
+    for m in kova.screen.monitors() {
+        if m.area.intersect(area).is_empty() { continue }
+        let (adapter, hdr) = adapter_of(m.handle)
+        kova.win.drop_com(mut adapter)
+        if hdr { return true }
+    }
+    false
+}
+
+/// Starts a capture. `area` is relative to the target; `None` takes all of it. `interval_ms` above 0 asks
+/// Windows not to deliver frames faster than that.
+pub fn Feed.open(target: Target, area: Option<kova.geom.Rect>, with_pointer: bool, interval_ms: f64) -> Feed
+    needs { Rt, kova.win.W, kova.win.Com, std.Unsafe } fails { kova.Fault } {
+    let f = Feed { dev: 0, ctx: 0, item: 0, pool: 0, session: 0, staging: 0, area: kova.geom.Rect.new(0, 0, 0, 0), w: 0, h: 0, scratch: kova.win.block(64) }
+    try { f.start(target, area, with_pointer, interval_ms)? } catch { kova.Fault { text } => { f.close(); fail kova.Fault { text } } }
+    f
+}
+
+priv fn Feed.start(mut f: Feed, target: Target, area: Option<kova.geom.Rect>, with_pointer: bool, interval_ms: f64)
+    needs { Rt, kova.win.W, kova.win.Com, std.Unsafe } fails { kova.Fault } {
+    let interop = activation("Windows.Graphics.Capture.GraphicsCaptureItem", "3628e81b-3cac-4c60-b7f4-23ce0e0c3356")
+    if interop == 0 { fail broken(kova.t("die Grafikaufnahme ist nicht verfügbar", "graphics capture is not available")) }
+    let (slot, handle) = match target { .Window { hwnd } => (3u64, hwnd), .Monitor { handle } => (4u64, handle) }
+    let rc = kova.win.Com.g4(kova.win.method(interop, slot), interop, handle, kova.win.guid("79c3f95b-31f7-4ec2-a464-632ef5d30760"), mut f.item)
+    kova.win.drop_com(mut interop)
+    if rc < 0 || f.item == 0 { fail broken(if target is .Window { .. } { kova.t("dieses Fenster lässt sich nicht aufnehmen", "this window cannot be captured") } else { kova.t("dieser Monitor lässt sich nicht aufnehmen", "this display cannot be captured") }) }
+    let size: u64 = 0
+    let _ = kova.win.Com.o2(kova.win.method(f.item, 7), f.item, mut size)
+    let full = extent(size)
+    f.area = if area is .Some(a) { a.intersect(full) } else { full }
+    if f.area.is_empty() { fail broken(kova.t("das Ziel hat keine sichtbare Fläche", "the target has no visible area")) }
+
+    // A device on the adapter that drives the display saves a copy between graphics cards.
+    let (adapter, _) = adapter_of(match target { .Monitor { handle } => handle, .Window { hwnd } => kova.win.W.monitor_from_window(hwnd, 2) })
+    let level: u32 = 0
+    let made = Rt.device(adapter, if adapter == 0 { 1 } else { 0 }, 0, 0x20, 0, 0, 7, mut f.dev, mut level, mut f.ctx)
+    kova.win.drop_com(mut adapter)
+    if made < 0 && Rt.device(0, 5, 0, 0x20, 0, 0, 7, mut f.dev, mut level, mut f.ctx) < 0 { fail broken(kova.t("Direct3D 11 fehlt", "no Direct3D 11 device")) }
+
+    f.staging = f.texture(3, 0, 0x20000)?
+    let dxgi = kova.win.query(f.dev, "54ec77fa-1377-44e6-8c32-88fd5f44c84c")
+    let plain: u64 = 0
+    let _ = Rt.wrap(dxgi, mut plain)
+    kova.win.drop_com(mut dxgi)
+    let device = if plain == 0 { 0 } else { kova.win.query(plain, "a37624ab-8d5f-4650-9d3e-9eae3d9bc670") }
+    kova.win.drop_com(mut plain)
+    let pools = activation("Windows.Graphics.Capture.Direct3D11CaptureFramePool", "589b103f-6bbc-5df5-a991-02e28b3b66d5")
+    if device != 0 && pools != 0 { let _ = kova.win.Com.o6(kova.win.method(pools, 6), pools, device, BGRA, 2, size, mut f.pool) }
+    kova.win.drop_com(mut pools)
+    kova.win.drop_com(mut device)
+    if f.pool == 0 { fail broken(kova.t("kein Bildpuffer", "no frame pool")) }
+    if kova.win.Com.o3(kova.win.method(f.pool, 10), f.pool, f.item, mut f.session) < 0 { fail broken(kova.t("keine Aufnahmesitzung", "no capture session")) }
+
+    // Older Windows versions lack these options and then keep their default.
+    f.option("2c39ae40-7d2e-5044-804e-8b6799d4cf9e", if with_pointer { 1 } else { 0 })
+    f.option("f2cdd966-22ae-5ea1-9596-3a289344c3be", 0)
+    if interval_ms > 0.0 { f.option("67c0ea62-1f85-5061-925a-239be0ac09cb", (interval_ms * 10_000.0).to_u64()) }
+    if kova.win.Com.c1(kova.win.method(f.session, 6), f.session) < 0 { fail broken(kova.t("die Aufnahme startete nicht", "the capture did not start")) }
+}
+
+priv fn broken(why: str) -> kova.Fault needs { kova.win.W } { kova.Fault { text: kova.t("Windows konnte den Bildschirm nicht aufnehmen: $why.", "Windows could not capture the screen: $why.") } }
+priv fn extent(size: u64) -> kova.geom.Rect { kova.geom.Rect.new(0, 0, (size & 0xffffffff).to_i32(), (size >> 32).to_i32()) }
+
+priv fn Feed.option(f: Feed, id: str, v: u64) needs { kova.win.Com, std.Unsafe } {
+    let s = kova.win.query(f.session, id)
+    if s != 0 { let _ = kova.win.Com.c2(kova.win.method(s, 7), s, v) }
+    kova.win.drop_com(mut s)
+}
+
+/// A texture of the captured size.
+pub fn Feed.texture(f: Feed, usage: u32, bind: u32, access: u32) -> u64 needs { kova.win.W, kova.win.Com, std.Unsafe } fails { kova.Fault } {
+    let words = [f.area.w.to_u32(), f.area.h.to_u32(), 1, 1, BGRA.to_u32(), 1, 0, usage, bind, access, 0]
+    for i in 0..words.len() { std.ffi.MutPtr.from_raw<u32>(f.scratch + i * 4).write(words[i]) }
+    let out: u64 = 0
+    if kova.win.Com.o4(kova.win.method(f.dev, 5), f.dev, f.scratch, 0, mut out) < 0 { fail broken(kova.t("zu wenig Grafikspeicher", "not enough graphics memory")) }
+    out
+}
+
+/// Copies the newest waiting frame into the staging texture. `false` when the picture did not change.
+pub fn Feed.next(mut f: Feed) -> bool needs { kova.win.W, kova.win.Com, std.Unsafe } fails { kova.Fault } {
+    let last: u64 = 0
+    while true {
+        let frame: u64 = 0
+        let rc = kova.win.Com.o2(kova.win.method(f.pool, 7), f.pool, mut frame)
+        if rc < 0 { retire(mut last); fail broken(kova.t("die Grafikkarte wurde zurückgesetzt", "the graphics device was lost")) }
+        if frame == 0 { break }
+        retire(mut last)
+        last = frame
+    }
+    if last == 0 { return false }
+    let (surface, size) = (0u64, 0u64)
+    let _ = kova.win.Com.o2(kova.win.method(last, 6), last, mut surface)
+    let _ = kova.win.Com.o2(kova.win.method(last, 8), last, mut size)
+    let access = if surface == 0 { 0 } else { kova.win.query(surface, "a9b3d012-3df2-4ee3-b8d1-8695f457d3c1") }
+    let tex: u64 = 0
+    if access != 0 { let _ = kova.win.Com.g3(kova.win.method(access, 3), access, kova.win.guid(TEXTURE), mut tex) }
+    if tex != 0 {
+        // A window may have shrunk since the start; what lies outside it is stale.
+        let part = f.area.intersect(extent(size))
+        f.w = part.w
+        f.h = part.h
+        if !part.is_empty() {
+            let edges = [part.x, part.y, 0i32, part.right(), part.bottom(), 1i32]
+            for i in 0..edges.len() { std.ffi.MutPtr.from_raw<i32>(f.scratch + i * 4).write(edges[i]) }
+            let _ = kova.win.Com.c9(kova.win.method(f.ctx, 46), f.ctx, f.staging, 0, 0, 0, 0, tex, 0, f.scratch)
+        }
+    }
+    kova.win.drop_com(mut tex)
+    kova.win.drop_com(mut access)
+    kova.win.drop_com(mut surface)
+    retire(mut last)
+    true
+}
+
+/// Waits for the first frame.
+pub fn Feed.first(mut f: Feed) needs { kova.win.W, kova.win.Com, std.Unsafe } fails { kova.Fault } {
+    let end = kova.win.now_ms() + 1200.0
+    while !f.next()? {
+        if kova.win.now_ms() > end { fail broken(kova.t("es kam kein Bild an, vielleicht ist das Fenster minimiert", "no picture arrived; the window may be minimized")) }
+        kova.win.W.sleep(1)
+    }
+}
+
+/// Makes the staging texture readable. Pair with `unmap`.
+pub fn Feed.map(f: Feed) -> View needs { kova.win.W, kova.win.Com, std.Unsafe } fails { kova.Fault } {
+    if kova.win.Com.c6(kova.win.method(f.ctx, 14), f.ctx, f.staging, 0, 1, 0, f.scratch) < 0 { fail broken(kova.t("die Grafikkarte wurde zurückgesetzt", "the graphics device was lost")) }
+    View { at: kova.win.peek(f.scratch), pitch: kova.win.peek(f.scratch + 8) & 0xffffffff, w: f.w, h: f.h }
+}
+pub fn Feed.unmap(f: Feed) needs { kova.win.Com, std.Unsafe } { let _ = kova.win.Com.c3(kova.win.method(f.ctx, 15), f.ctx, f.staging, 0) }
+
+/// Closing hands the buffer back to the pool at once; releasing alone may do that later.
+priv fn retire(mut obj: u64) needs { kova.win.Com, std.Unsafe } {
+    if obj == 0 { return }
+    let c = kova.win.query(obj, "30d5a829-7fa4-4026-83bb-d75bae4ea99e")
+    if c != 0 { let _ = kova.win.Com.c1(kova.win.method(c, 6), c) }
+    kova.win.drop_com(mut c)
+    kova.win.drop_com(mut obj)
+}
+
+pub fn Feed.close(mut f: Feed) needs { kova.win.W, kova.win.Com, std.Unsafe } {
+    retire(mut f.session)
+    retire(mut f.pool)
+    kova.win.drop_com(mut f.item)
+    kova.win.drop_com(mut f.staging)
+    kova.win.drop_com(mut f.ctx)
+    kova.win.drop_com(mut f.dev)
+    kova.win.release(f.scratch)
+    f.scratch = 0
+}
+
+/// One picture of a window, also when other windows cover it.
+pub fn window_shot(hwnd: u64, with_pointer: bool) -> kova.pixels.Bitmap needs { Rt, kova.win.W, kova.win.Com, std.Unsafe } fails { kova.Fault } {
+    let f = Feed.open(.Window { hwnd }, .None, with_pointer, 0.0)?
+    try {
+        f.first()?
+        let v = f.map()?
+        let line = v.w.to_u64() * 4
+        let px: Vec<u8> = Vec.filled(line * v.h.to_u64(), 0u8)
+        for y in 0..v.h.to_u64() { let _ = kova.win.W.copy_bytes_out(mut px[y * line..(y + 1) * line], v.at + y * v.pitch, line) }
+        f.unmap()
+        // The alpha channel describes the window composition, not the picture.
+        let at: u64 = 3
+        while at < px.len() { px[at] = 255; at += 4 }
+        f.close()
+        kova.pixels.Bitmap { w: v.w.to_u32(), h: v.h.to_u32(), px }
+    } catch { kova.Fault { text } => { f.close(); fail kova.Fault { text } } }
+}

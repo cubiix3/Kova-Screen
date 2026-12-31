@@ -1,0 +1,30 @@
+namespace kova.setup_tests
+
+priv fn setup(name: str, size: u64, data: [u8]) -> Vec<u8> {
+    let b = std.bytes.of_str("MZapp")
+    b.push_u32_le(name.len().to_u32())
+    b.push_u64_le(size)
+    b.push_str(name)
+    b.push_bytes(data)
+    b.push_u64_le(5)
+    b.push_str("KOVASET1")
+    let out: Vec<u8> = []
+    for c in b { out.push(c) }
+    out
+}
+
+test "a setup gives back the app and its files" {
+    let .Some(p) = kova.setup.unpack(setup("LICENSE-MIT", 3, [7u8, 8, 9])) else { assert false; return }
+    assert p.start == 5 && p.files.len() == 1
+    assert p.files[0].0 == "LICENSE-MIT" && p.files[0].1 == [7u8, 8, 9]
+}
+
+test "damaged setups and foreign names are refused" {
+    assert kova.setup.unpack(setup("LICENSE-MIT", 4, [7u8, 8, 9])) is .None
+    assert kova.setup.unpack(setup("LICENSE-MIT", 0xffffffffffffffff, [7u8])) is .None
+    assert kova.setup.unpack(setup("..\\evil.exe", 1, [7u8])) is .None
+    let cut = setup("LICENSE-MIT", 3, [7u8, 8, 9])
+    let _ = cut.pop()?
+    assert kova.setup.unpack(cut) is .None
+    assert kova.setup.unpack([]) is .None
+}

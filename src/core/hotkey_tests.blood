@@ -1,0 +1,30 @@
+namespace kova.hotkey_tests
+
+priv fn norm(s: str) -> str { if kova.hotkey.Hotkey.parse(s) is .Some(k) { k.text() } else { "-" } }
+
+test "bindings parse and print canonically" {
+    assert norm("PrintScreen") == "PrintScreen" && norm("druck") == "PrintScreen"
+    assert norm(" shift + CTRL + r ") == "Ctrl+Shift+R" && norm("win+alt+f13") == "Alt+Win+F13"
+    assert norm("Ctrl+Alt+PageDown") == "Ctrl+Alt+PageDown" && norm("ctrl+arrowleft") == "Ctrl+Left"
+}
+
+test "invalid bindings are refused" {
+    for bad in ["", "Ctrl", "Ctrl+", "Ctrl+R+S", "F25", "F0", "Ctrl+ß", "nonsense"] { assert norm(bad) == "-" }
+}
+
+test "every default binding is valid and free of conflicts" {
+    let h = kova.settings.Hotkeys {}
+    let all = [h.region_screenshot, h.fullscreen_screenshot, h.window_screenshot, h.all_monitors_screenshot, h.repeat_last_region, h.record_mp4, h.record_gif, h.stop_recording]
+    for b in all { assert kova.hotkey.Hotkey.parse(b) is .Some(k) && k.is_safe() && k.text() == b }
+    for i in 0..all.len() { for j in 0..i { assert all[i] != all[j] } }
+}
+
+test "bindings compare by meaning" {
+    assert kova.hotkey.Hotkey.parse("Ctrl+Shift+R") == kova.hotkey.Hotkey.parse("shift+control+r")
+    assert kova.hotkey.Hotkey.parse("Ctrl+R") != kova.hotkey.Hotkey.parse("Alt+R")
+}
+
+test "a bare letter is not a safe global hotkey" {
+    assert !(kova.hotkey.Hotkey { mods: 4, vk: 0x41 }).is_safe()
+    assert (kova.hotkey.Hotkey { mods: 2, vk: 0x41 }).is_safe() && (kova.hotkey.Hotkey { mods: 0, vk: 0x78 }).is_safe()
+}

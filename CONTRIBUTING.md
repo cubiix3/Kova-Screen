@@ -20,70 +20,46 @@ of scope; please open an issue before building anything in that direction.
 
 ## Setup
 
-- [Rust](https://rustup.rs) — the version is pinned by `rust-toolchain.toml`
-- [Node.js](https://nodejs.org) 20 or newer
-- MSVC build tools (Visual Studio, *Desktop development with C++*)
+See [Build from source](README.md#build-from-source). `scripts/build.ps1 -Dev`
+makes a debug build with symbols.
 
-Run cargo from a Developer PowerShell, or use `scripts/cargo-msvc.ps1` to
-discover the installed Visual Studio environment:
+Run a build without touching your own settings, history or autostart entry:
 
 ```powershell
-cd ui && npm ci && cd ..
-.\scripts\cargo-msvc.ps1 check --workspace
-npx @tauri-apps/cli@2 dev --config apps/kova-screen/tauri.conf.json
+build/KovaScreen.exe --data-dir C:\Temp\kova-test
 ```
 
-Through the script, quote the separator (`'--'`): PowerShell swallows a bare
-`--`, for example `.\scripts\cargo-msvc.ps1 clippy --workspace --all-targets '--' -D warnings`.
+Each data folder is its own instance with its own upload key. Give the test
+profile other hotkeys, because Windows assigns each combination only once.
 
 ## Before you push
 
-Run what CI runs:
-
-```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace -- --test-threads=1
-cd ui && npm run lint && npm run build
+```powershell
+./scripts/build.ps1 -Test
 ```
 
-All four must pass. Clippy is treated as an error, not a suggestion.
+It rewrites the list of imported Windows functions in `package.blood`, checks,
+tests and builds. CI runs the same script.
 
 ## Tests
 
-Tests are expected with a change, and they should fail for a real reason. A test
-that only asserts a function returns `Ok` is not much use; a test that pins down
-behaviour someone could plausibly break is.
-
-Some tests capture the real screen. They call `require_interactive_desktop!()`,
-which skips them with a printed reason on a locked workstation or a session with
-no display — so a skipped run is visible rather than silently green. Tests that
-assert *error* handling must not gate on it: those have to hold everywhere.
-
-Tests that touch a single global resource — the clipboard, the `Run` registry
-key — serialise on a module-level mutex. Add yours to it rather than hoping the
-scheduler is kind.
-
-Frontend interaction regressions run in a browser at
-`http://localhost:5173/tests/ui.html` after `npm run dev` in `ui/`. This page uses
-Tauri's mock IPC with synthetic settings and captures; it never changes user
-data. The page title reports PASS or FAIL, and `window.kovaUiTests.results`
-contains individual results. Check at 560, 700 and 960 pixels wide, with light
-and dark browser color preferences. `npm run lint` type-checks these tests too.
+Tests are expected with a change, and they should fail for a real reason: pin
+down behaviour someone could plausibly break. Pure logic lives next to its test
+as `name_tests.blood`. Windows, the screen, the clipboard and encoders are tried
+in the running app; [Docs/FEATURES.md](Docs/FEATURES.md) lists what to try.
+Use synthetic windows for screenshots that go into the repository.
 
 ## Code
 
-Rust is the default. Reach for the frontend only for the settings and history
-windows; anything on the capture path belongs in Rust, and usually in Win32.
-
-- `unsafe` needs a `// SAFETY:` comment stating the invariant that makes it
-  sound, not a restatement of what the call does.
-- Win32 handles belong in a guard type with a `Drop`. This app runs for days;
-  a leaked GDI object degrades the whole desktop, not just this process.
-- Errors that reach a user should read like a sentence they can act on.
-- Secrets — the vgy.me key, upload deletion links — must not reach a log line,
-  an error message, a `Debug` rendering, or the frontend. There are tests
-  asserting this; keep them passing.
+- Everything is Blood. Windows functions are declared in an `extern service`
+  close to where they are used.
+- Every handle has one owner that frees it on every path. This app runs for
+  days; a leaked GDI object degrades the whole desktop.
+- No timers or threads while the app is idle.
+- Text the user sees goes through `kova.t(german, english)` and says what to do
+  next.
+- The vgy.me key and deletion links must not reach an error message or a window.
+- Comments give the reason the code cannot show.
 
 ## Commits
 
@@ -101,6 +77,4 @@ Explain *why* in the body when the reason is not obvious from the diff.
 ## Reporting bugs
 
 Please include your Windows version and build, your monitor setup (how many, at
-which scaling factors), and what you expected instead. For capture problems,
-`KOVA_LOG=debug` produces a verbose log — check it before pasting; it should
-contain no secrets, and it is a bug if it does.
+which scaling factors), and what you expected instead.

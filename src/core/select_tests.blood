@@ -1,0 +1,63 @@
+namespace kova.select_tests
+
+priv fn pt(x: i32, y: i32) -> kova.geom.Point { kova.geom.Point { x, y } }
+priv fn rc(x: i32, y: i32, w: i32, h: i32) -> kova.geom.Rect { kova.geom.Rect { x, y, w, h } }
+priv fn desk() -> kova.geom.Rect { rc(-100, -50, 1100, 850) }
+priv fn sel(adjustable: bool) -> kova.select.Selector { kova.select.Selector.new(desk(), pt(0, 0), adjustable) }
+
+test "a drag in any direction selects across negative coordinates" {
+    let s = sel(false)
+    s.press(pt(200, 100))
+    s.motion(pt(-40, -20))
+    assert s.selection() == .Some(rc(-40, -20, 240, 120))
+    assert s.release(pt(-40, -20)) == .Region { r: rc(-40, -20, 240, 120) }
+}
+
+test "a tiny drag is a click" {
+    let s = sel(false)
+    s.press(pt(10, 10))
+    assert s.release(pt(12, 12)) == .Click
+}
+
+test "drags stop at the desktop edge" {
+    let s = sel(false)
+    s.press(pt(900, 700))
+    assert s.release(pt(5000, 5000)) == .Region { r: rc(900, 700, 100, 100) }
+}
+
+test "arrow corrections survive the mouse release" {
+    let s = sel(false)
+    s.press(pt(0, 0))
+    s.motion(pt(50, 50))
+    s.nudge(1, 0)
+    s.nudge(0, 10)
+    assert s.release(pt(50, 50)) == .Region { r: rc(0, 0, 51, 60) }
+}
+
+test "a recording region can be moved, resized and nudged before it is confirmed" {
+    let s = sel(true)
+    s.press(pt(100, 100))
+    assert s.release(pt(300, 200)) == .Pending
+    s.press(pt(200, 150))
+    assert s.release(pt(210, 140)) == .Pending
+    assert s.rect == .Some(rc(110, 90, 200, 100))
+    s.press(pt(310, 190))
+    assert s.release(pt(330, 195)) == .Pending
+    assert s.rect == .Some(rc(110, 90, 220, 105))
+    s.nudge(-10, 1)
+    assert s.rect == .Some(rc(100, 91, 220, 105))
+    s.press(pt(700, 700))
+    assert s.selection() is .None
+}
+
+test "resizing keeps a minimum size and stays on the desktop" {
+    let r = rc(0, 0, 50, 50)
+    let .Some(g) = kova.select.grip_at(r, pt(50, 25)) else { assert false; return }
+    assert g.ex == 1 && g.ey == 0
+    assert kova.select.adjusted(g, pt(-500, 25), desk()) == rc(0, 0, 4, 50)
+    assert kova.select.adjusted(g, pt(5000, 25), desk()) == rc(0, 0, 1000, 50)
+    assert kova.select.moved(r, -9999, 9999, desk()) == rc(-100, 750, 50, 50)
+    assert kova.select.grip_at(r, pt(80, 80)) is .None
+}
+
+test "video dimensions are even" { assert kova.select.even(rc(1, 1, 101, 33)) == rc(1, 1, 100, 32) }

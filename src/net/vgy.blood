@@ -1,0 +1,97 @@
+/// The vgy.me upload format: request body, reply and link checks. No network access here.
+namespace kova.vgy
+
+pub const ENDPOINT: str = "https://vgy.me/upload"
+
+pub struct Links { pub page: str, pub direct: str, pub delete: str }
+
+pub fn accepts(name: str) -> bool { mime(name) is .Some(_) }
+
+priv fn mime(name: str) -> Option<str> {
+    let n = name.lower()
+    if n.ends_with(".png") { .Some("image/png") }
+    else if n.ends_with(".jpg") || n.ends_with(".jpeg") { .Some("image/jpeg") }
+    else if n.ends_with(".webp") { .Some("image/webp") }
+    else if n.ends_with(".gif") { .Some("image/gif") }
+    else { .None }
+}
+
+/// Captures never travel in plain text. A local test server is the only exception.
+pub fn endpoint_ok(url: str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")
+}
+
+pub fn delete_ok(url: str) -> bool { url.starts_with("https://vgy.me/") }
+
+pub fn content_type(boundary: str) -> str { "multipart/form-data; boundary=$boundary" }
+
+pub fn body(boundary: str, name: str, data: [u8], key: str) -> Vec<u8> needs { kova.win.W } fails { kova.Fault } {
+    let kind = mime(name) ?? fail kova.Fault { text: kova.t("vgy.me nimmt keine MP4-Dateien an.", "vgy.me does not accept MP4 files.") }
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len() + 512)
+    put(mut out, "--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"${escape(name)}\"\r\nContent-Type: $kind\r\n\r\n")
+    out.push_bytes(data)
+    put(mut out, "\r\n")
+    let user = escape(key.trim())
+    if !user.is_empty() { put(mut out, "--$boundary\r\nContent-Disposition: form-data; name=\"userkey\"\r\n\r\n$user\r\n") }
+    put(mut out, "--$boundary--\r\n")
+    out
+}
+
+priv fn put(mut out: Vec<u8>, s: str) { out.push_bytes(std.bytes.of_str(s)) }
+
+/// Keeps quotes and line breaks from ending a header or field early.
+priv fn escape(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        let u: u32 = c
+        if u < 32 || u == 127 { continue }
+        std.text.push_scalar(mut out, if u == 34 || u == 92 { 95 } else { u })
+    }
+    out
+}
+
+pub fn parse_reply(status: u32, body: [u8]) -> Links needs { kova.win.W } fails { kova.Fault } {
+    let ok = status >= 200 && status < 300
+    let v = try { std.json.decode_bytes<std.json.Value>(body)? } catch { std.json.Bad { .. } => {
+        fail kova.Fault { text: if ok { kova.t("Die Antwort von vgy.me war unverständlich.", "vgy.me sent an answer that makes no sense.") } else { kova.t("vgy.me hat den Upload abgelehnt (HTTP $status).", "vgy.me rejected the upload (HTTP $status).") } }
+    } }
+    if member(v, "error") is .Some(.Bool { value: true }) {
+        let parts: Vec<str> = []
+        if member(v, "messages") is .Some(m) { strings(m, mut parts) }
+        let why = std.text.join(parts, "; ")
+        if why.len() > 200 {
+            let end: u64 = 200
+            while !why.is_char_boundary(end) { end -= 1 }
+            why = "${why[0..end]}..."
+        }
+        fail kova.Fault { text: if why.is_empty() { kova.t("vgy.me hat den Upload ohne Begründung abgelehnt.", "vgy.me rejected the upload without a reason.") } else { kova.t("vgy.me hat den Upload abgelehnt: $why", "vgy.me rejected the upload: $why") } }
+    }
+    if !ok { fail kova.Fault { text: kova.t("vgy.me meldet HTTP $status.", "vgy.me returned HTTP $status.") } }
+    let links = Links { page: link(v, "url"), direct: link(v, "image"), delete: link(v, "delete") }
+    if links.page.is_empty() && links.direct.is_empty() { fail kova.Fault { text: kova.t("vgy.me meldet Erfolg, schickt aber keinen Link.", "vgy.me reported success but returned no link.") } }
+    links
+}
+
+/// Links end up on the clipboard and in the browser, so anything but https is dropped.
+priv fn link(v: std.json.Value, key: str) -> str {
+    match member(v, key) {
+        .Some(.Str { value }) if value.starts_with("https://") => value.clone(),
+        _ => "",
+    }
+}
+
+priv fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] == key { return .Some(values[i].clone()) } }
+    }
+    .None
+}
+
+priv fn strings(v: std.json.Value, mut out: Vec<str>) {
+    match v {
+        .Str { value } => out.push(value.clone()),
+        .List { items } => { for i in 0..items.len() { strings(items[i], mut out) } },
+        .Object { values, .. } => { for i in 0..values.len() { strings(values[i], mut out) } },
+        _ => {},
+    }
+}

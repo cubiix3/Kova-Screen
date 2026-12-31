@@ -1,0 +1,194 @@
+/// A screenshot kept on top of other windows until it is closed. Its controls appear while the pointer is on it.
+namespace kova.pin
+
+struct Pin { main: u64, image: kova.pixels.Bitmap, picture: kova.win.Surface, style: u64, alpha: i32 = 255, over: bool = false }
+
+shareable extern service Proc { @c_symbol("kova_pin_proc") fn proc() -> std.ffi.CFn<u64>; }
+pub fn register() needs { kova.win.W, Proc, std.Unsafe } { kova.win.register("KovaPin", Proc.proc(), 32512, 0x2000B) }
+
+// 1 and 2 belong to Enter and Esc.
+priv const COPY: u32 = 3
+priv const FADE: u32 = 4
+priv const CLOSE: u32 = 5
+priv const SMALLEST: i32 = 120
+
+/// Largest size that keeps the aspect ratio and is never enlarged.
+pub fn fit(w: i32, h: i32, max_w: i32, max_h: i32) -> (i32, i32) requires w > 0 && h > 0 {
+    let scale = std.num.min(std.num.min(kova.geom.max(max_w, 1).to_f64() / w.to_f64(), kova.geom.max(max_h, 1).to_f64() / h.to_f64()), 1.0)
+    (kova.geom.max((w.to_f64() * scale + 0.5).to_i32(), 1), kova.geom.max((h.to_f64() * scale + 0.5).to_i32(), 1))
+}
+
+pub fn show(main: u64, move image: kova.pixels.Bitmap, look: kova.theme.Palette, animate: bool) needs { kova.win.W, kova.ui.Ctl, std.Unsafe } fails { kova.Fault } {
+    let m = kova.screen.monitor_at(kova.screen.cursor()) ?? fail kova.Fault { text: kova.t("Kein Monitor gefunden.", "No display was found.") }
+    let margin = kova.geom.dp(24, m.dpi)
+    let (iw, ih) = (image.w.to_i32(), image.h.to_i32())
+    let (w, h) = fit(iw, ih, m.work.w - 2 * margin, m.work.h - 2 * margin)
+    let picture = kova.win.Surface.new(iw, ih)?
+    let _ = kova.win.W.copy_bytes_in(picture.bits, image.px, image.px.len())
+    let style = kova.ui.style(look, m.dpi, animate)
+    kova.ui.set(style, kova.ui.Style { back: look.raised, ..kova.ui.get(style) })
+    let raw = std.hot.box_new<Pin>(Pin { main, image: move image, picture, style })
+    let hwnd = kova.win.open("KovaPin", kova.t("Kova Screen, angehefteter Screenshot", "Kova Screen, pinned screenshot"), 0x00090088, 0x82040000, kova.geom.Rect.new(m.work.x + (m.work.w - w) / 2, m.work.y + (m.work.h - h) / 2, w, h), 0, raw)
+    if hwnd == 0 {
+        std.hot.box_drop<Pin>(raw)
+        picture.free()
+        kova.ui.drop_style(style)
+        fail kova.Fault { text: kova.t("Der Screenshot konnte nicht angeheftet werden.", "The screenshot could not be pinned.") }
+    }
+    let _ = kova.win.W.set_layered(hwnd, 0, 255, 2)
+    let none = kova.geom.Rect.new(0, 0, 0, 0)
+    for (n, icon, name) in [(COPY, 0xE8C8u32, kova.t("Kopieren", "Copy")), (FADE, 0xE7B3, kova.t("Durchsichtig", "See-through")), (CLOSE, 0xE8BB, kova.t("Schließen", "Close"))] {
+        let _ = kova.win.W.show(kova.ui.add(hwnd, style, kova.ui.ICON, n, icon, name, false, none), 0)
+    }
+    arrange(hwnd, style)
+    kova.theme.rounded(hwnd, look)
+    let _ = kova.win.W.show(hwnd, 5)
+    let _ = kova.win.W.set_foreground(hwnd)
+}
+
+/// The strip with the controls, in the top right corner.
+priv fn strip(h: u64, f: kova.win.Fonts) -> kova.geom.Rect needs { kova.win.W } {
+    let w = 3 * f.px(30) + 4 * f.px(3)
+    kova.geom.Rect.new(kova.geom.max(kova.win.client(h).w - w - f.px(8), 0), f.px(8), w, f.px(36))
+}
+priv fn arrange(h: u64, style: u64) needs { kova.win.W, std.Unsafe } {
+    let f = kova.ui.get(style).fonts
+    let r = strip(h, f)
+    for n in [COPY, FADE, CLOSE] { kova.ui.place(button(h, n), kova.geom.Rect.new(r.x + f.px(3) + (n - COPY).to_i32() * f.px(33), r.y + f.px(3), f.px(30), f.px(30))) }
+}
+priv fn button(h: u64, n: u32) -> u64 needs { kova.win.W } { kova.ui.child(h, kova.ui.id(kova.ui.ICON, n)) }
+
+@c_fn("kova_pin_proc")
+pub fn proc(h: u64, m: u32, wp: u64, lp: i64) -> i64 {
+    provide { kova.win.W } { provide { std.Unsafe } {
+        if m == kova.win.WM_DRAWITEM { kova.ui.draw(kova.ui.item(lp)); return 1 }
+        let raw = kova.win.state_of(h, m, lp)
+        if raw == 0 { return kova.win.W.def_proc(h, m, wp, lp) }
+        match m {
+            kova.win.WM_NCDESTROY => {
+                let _ = kova.win.W.set_long(h, -21, 0)
+                let p = std.hot.box_into_inner<Pin>(raw)
+                p.picture.free()
+                kova.ui.drop_style(p.style)
+                return 0
+            },
+            kova.win.WM_ERASEBKGND => return 1,
+            // The resize frame exists for Windows, but the picture covers it.
+            kova.win.WM_NCCALCSIZE => { if wp != 0 { return 0 } },
+            kova.win.WM_NCACTIVATE => return 1,
+            kova.win.WM_NCHITTEST => return hit(h, lp),
+            // Only clicks; the buttons also report their focus.
+            kova.win.WM_COMMAND => { if wp >> 16 != 0 { return 0 }; if wp & 0xffff == 2 || wp & 0xfff == CLOSE.to_u64() { let _ = kova.win.W.destroy_window(h); return 0 } },
+            _ => {},
+        }
+        let .Some(p) = std.hot.try_box_take<Pin>(raw) else { return kova.win.while_busy(h, m, wp, lp) }
+        let known = p.handle(h, m, wp, lp)
+        std.hot.box_put<Pin>(raw, move p)
+        if known is .Some(v) { v } else { kova.win.W.def_proc(h, m, wp, lp) }
+    } }
+}
+
+/// The edges resize, everything else moves. The controls are windows of their own.
+priv fn hit(h: u64, lp: i64) -> i64 needs { kova.win.W } {
+    let e = kova.win.Edges { l: 0, t: 0, r: 0, b: 0 }
+    let _ = kova.win.W.window_rect(h, mut e)
+    let (x, y, k) = (kova.win.lo_i16(lp), kova.win.hi_i16(lp), kova.geom.dp(7, kova.win.W.window_dpi(h)))
+    let col = if x < e.l + k { 0i64 } else if x >= e.r - k { 2 } else { 1 }
+    let row = if y < e.t + k { 0i64 } else if y >= e.b - k { 2 } else { 1 }
+    if col == 1 && row == 1 { return 2 }
+    [13i64, 12, 14, 10, 2, 11, 16, 15, 17][(row * 3 + col).to_u64()]
+}
+
+priv fn Pin.handle(mut p: Pin, h: u64, m: u32, wp: u64, lp: i64) -> Option<i64> needs { kova.win.W, std.Unsafe } {
+    let f = kova.ui.get(p.style).fonts
+    match m {
+        kova.win.WM_PAINT => p.paint(h),
+        kova.win.WM_SIZE => { arrange(h, p.style); let _ = kova.win.W.invalidate_all(h, 0, 0) },
+        kova.win.WM_NCMOUSEMOVE | kova.win.WM_MOUSEMOVE => { if !p.over { p.show_controls(h, true) }; return .None },
+        kova.win.WM_TIMER => {
+            let e = kova.win.Edges { l: 0, t: 0, r: 0, b: 0 }
+            let _ = kova.win.W.window_rect(h, mut e)
+            if !e.rect().contains(kova.screen.cursor()) { p.show_controls(h, false) }
+        },
+        kova.win.WM_COMMAND => match (wp & 0xfff).to_u32() {
+            COPY => p.to_clipboard(h),
+            FADE => p.fade(h, if p.alpha == 255 { 160 } else { 255 }),
+            _ => {},
+        },
+        kova.win.WM_ACCEL => { if wp == 0x43 { p.to_clipboard(h) } },
+        kova.win.WM_MOUSEWHEEL => {
+            let up = kova.win.hi_i16(wp.to_i64()) > 0
+            // With Ctrl the wheel changes how much shines through.
+            if wp & 8 != 0 { p.fade(h, kova.geom.clamp(p.alpha + if up { 24 } else { -24 }, 63, 255)) }
+            else { p.zoom(h, if up { 1.1 } else { 1.0 / 1.1 }, kova.geom.Point { x: kova.win.lo_i16(lp), y: kova.win.hi_i16(lp) }) }
+        },
+        kova.win.WM_NCLBUTTONDBLCLK => { let r = kova.win.client(h); p.zoom(h, p.picture.w.to_f64() / kova.geom.max(r.w, 1).to_f64(), kova.screen.cursor()) },
+        SIZING => {
+            let at = std.ffi.MutPtr.from_raw<kova.win.Edges>(lp.to_u64())
+            at.write(p.keep_ratio(at.read(), wp, f.px(SMALLEST)))
+            return .Some(1)
+        },
+        kova.win.WM_DPICHANGED => {
+            // The picture keeps its pixels, only the controls follow the display.
+            kova.ui.resize(p.style, (wp & 0xffff).to_u32())
+            arrange(h, p.style)
+            let _ = kova.win.W.invalidate_all(h, 0, 0)
+        },
+        _ => return .None,
+    }
+    .Some(0)
+}
+priv const SIZING: u32 = 0x0214
+
+priv fn Pin.show_controls(mut p: Pin, h: u64, on: bool) needs { kova.win.W } {
+    p.over = on
+    for n in [COPY, FADE, CLOSE] { let _ = kova.win.W.show(button(h, n), if on { 8 } else { 0 }) }
+    let _ = if on { kova.win.W.set_timer(h, 1, 300, 0) } else { kova.win.W.kill_timer(h, 1).to_u64() }
+    let _ = kova.win.W.invalidate_all(h, 0, 0)
+}
+
+priv fn Pin.fade(mut p: Pin, h: u64, alpha: i32) needs { kova.win.W, std.Unsafe } {
+    p.alpha = alpha
+    let _ = kova.win.W.set_layered(h, 0, alpha.to_u8(), 2)
+    kova.ui.set_on(button(h, FADE), alpha < 255)
+}
+
+/// Resizes around `at`, which stays where it is.
+priv fn Pin.zoom(p: Pin, h: u64, by: f64, at: kova.geom.Point) needs { kova.win.W, std.Unsafe } {
+    let e = kova.win.Edges { l: 0, t: 0, r: 0, b: 0 }
+    let _ = kova.win.W.window_rect(h, mut e)
+    let r = e.rect()
+    let least = kova.ui.get(p.style).fonts.px(SMALLEST)
+    let w = kova.geom.clamp((r.w.to_f64() * by + 0.5).to_i32(), kova.geom.min(least, p.picture.w), kova.geom.min(p.picture.w * 8, 16_000))
+    let hh = kova.geom.max((w.to_f64() * p.picture.h.to_f64() / p.picture.w.to_f64() + 0.5).to_i32(), 1)
+    let real = w.to_f64() / r.w.to_f64()
+    let _ = kova.win.W.set_pos(h, 0, at.x - ((at.x - r.x).to_f64() * real).to_i32(), at.y - ((at.y - r.y).to_f64() * real).to_i32(), w, hh, 0x14)
+}
+
+/// Corrects a rectangle that is being dragged at `edge` (WMSZ_*).
+priv fn Pin.keep_ratio(p: Pin, e: kova.win.Edges, edge: u64, least: i32) -> kova.win.Edges {
+    let ratio = p.picture.h.to_f64() / p.picture.w.to_f64()
+    let by_height = edge == 3 || edge == 6
+    let w = kova.geom.max(if by_height { ((e.b - e.t).to_f64() / ratio + 0.5).to_i32() } else { e.r - e.l }, kova.geom.min(least, p.picture.w))
+    let h = kova.geom.max((w.to_f64() * ratio + 0.5).to_i32(), 1)
+    let out = e
+    if edge == 1 || edge == 4 || edge == 7 { out.l = e.r - w } else { out.r = e.l + w }
+    if edge == 3 || edge == 4 || edge == 5 { out.t = e.b - h } else { out.b = e.t + h }
+    out
+}
+
+priv fn Pin.to_clipboard(p: Pin, h: u64) needs { kova.win.W, std.Unsafe } {
+    let ok = try { kova.clipboard.set_image(p.main, p.image, kova.media.png(p.image), "")?; true } catch { kova.Fault { .. } => false }
+    kova.ui.set_icon(button(h, COPY), if ok { 0xE73E } else { 0xE783 })
+}
+
+priv fn Pin.paint(p: Pin, h: u64) needs { kova.win.W, std.Unsafe } {
+    let s = kova.ui.get(p.style)
+    kova.win.paint_on(h) { b, area =>
+        // Enlarged pictures keep their hard pixels.
+        let _ = kova.win.W.stretch_mode(b.dc, if area.w > p.picture.w { 3 } else { 4 })
+        let _ = kova.win.W.brush_org(b.dc, 0, 0, 0)
+        let _ = kova.win.W.stretch(b.dc, 0, 0, area.w, area.h, p.picture.dc, 0, 0, p.picture.w, p.picture.h, kova.win.SRCCOPY)
+        if p.over { kova.win.round(b, strip(h, s.fonts), s.fonts.px(6), s.look.raised, s.look.stroke) }
+    }
+}

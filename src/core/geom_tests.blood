@@ -1,0 +1,33 @@
+namespace kova.geom_tests
+
+test "intersection and union handle negative monitor coordinates" {
+    let left = kova.geom.Rect.new(-1920, -200, 1920, 1080)
+    let main = kova.geom.Rect.new(0, 0, 3440, 1440)
+    let across = kova.geom.Rect.new(-100, 100, 300, 50)
+    assert across.intersect(left) == kova.geom.Rect.new(-100, 100, 100, 50)
+    assert across.intersect(main) == kova.geom.Rect.new(0, 100, 200, 50)
+    assert left.intersect(main).is_empty()
+    assert left.union(main) == kova.geom.Rect.new(-1920, -200, 5360, 1640)
+}
+
+test "minus covers exactly the pixels outside the cut" {
+    let a = kova.geom.Rect.new(0, 0, 10, 8)
+    for b in [kova.geom.Rect.new(2, 3, 4, 2), kova.geom.Rect.new(-5, -5, 7, 7), kova.geom.Rect.new(20, 20, 5, 5), a] {
+        let parts = a.minus(b)
+        let area: i64 = 0
+        for p in parts { area += p.area(); assert p.intersect(b).is_empty() }
+        assert area == a.area() - a.intersect(b).area()
+    }
+}
+
+test "best overlap picks the larger share and the later display on a tie" {
+    let areas = [kova.geom.Rect.new(0, 0, 100, 100), kova.geom.Rect.new(100, 0, 100, 100)]
+    assert kova.geom.best_overlap(kova.geom.Rect.new(80, 0, 60, 10), areas) == .Some(1)
+    assert kova.geom.best_overlap(kova.geom.Rect.new(90, 0, 20, 10), areas) == .Some(1)
+    assert kova.geom.best_overlap(kova.geom.Rect.new(50, 0, 60, 10), areas) == .Some(0)
+    assert kova.geom.best_overlap(kova.geom.Rect.new(500, 0, 60, 10), areas) == .None
+}
+
+test "design units scale with the monitor dpi" {
+    assert kova.geom.dp(24, 96) == 24 && kova.geom.dp(24, 144) == 36 && kova.geom.dp(1, 120) == 1
+}

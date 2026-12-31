@@ -1,0 +1,177 @@
+/// The recording controls and the outline around the recorded area. Both are left out of screen captures.
+namespace kova.bar
+
+/// `text` is the time or a state, `info` describes the recording.
+struct Bar { main: u64, style: u64, text: str, info: str, phase: u64 = 0, countdown: u32, quiet: bool }
+
+shareable extern service Proc {
+    @c_symbol("kova_bar_proc") fn proc() -> std.ffi.CFn<u64>;
+    @c_symbol("kova_edge_proc") fn edge() -> std.ffi.CFn<u64>;
+}
+pub fn register() needs { kova.win.W, Proc, std.Unsafe } {
+    kova.win.register("KovaBar", Proc.proc(), 32512, 0x20000)
+    kova.win.register("KovaEdge", Proc.edge(), 32512, 0)
+}
+
+// 1 and 2 belong to Enter and Esc.
+priv const PAUSE: u32 = 3
+priv const STOP: u32 = 4
+priv const FRAME: i32 = 2
+priv const WIDE: i32 = 352
+priv const HIGH: i32 = 52
+
+/// Opens the controls at the bottom of the display. With a countdown they first count down and then post
+/// `kova.msg.COUNTDOWN`. `quiet` controls show only the countdown. Returns the window and whether captures can see it.
+pub fn show(main: u64, m: kova.screen.Monitor, look: kova.theme.Palette, animate: bool, countdown: u32, info: str, quiet: bool) -> (u64, bool) needs { kova.win.W, kova.ui.Ctl, std.sys.Env, std.Unsafe } {
+    let style = kova.ui.style(look, m.dpi, animate)
+    kova.ui.set(style, kova.ui.Style { back: look.raised, ..kova.ui.get(style) })
+    let raw = std.hot.box_new<Bar>(Bar { main, style, text: if countdown > 0 { "$countdown" } else { "00:00" }, info: info.clone(), countdown, quiet })
+    let (w, h) = (kova.geom.dp(WIDE, m.dpi), kova.geom.dp(HIGH, m.dpi))
+    let hwnd = kova.win.open("KovaBar", kova.t("Kova Screen Aufnahme", "Kova Screen recording"), 0x08000088, 0x82000000, kova.geom.Rect.new(m.work.x + (m.work.w - w) / 2, m.work.bottom() - h - kova.geom.dp(24, m.dpi), w, h), 0, raw)
+    if hwnd == 0 {
+        std.hot.box_drop<Bar>(raw)
+        kova.ui.drop_style(style)
+        return (0, false)
+    }
+    let hidden = kova.win.hide_from_captures(hwnd)
+    kova.theme.rounded(hwnd, look)
+    let none = kova.geom.Rect.new(0, 0, 0, 0)
+    let _ = kova.ui.add(hwnd, style, kova.ui.ICON, PAUSE, 0xE769, kova.t("Pause", "Pause"), false, none)
+    let _ = kova.ui.add(hwnd, style, kova.ui.BUTTON, STOP, 0, if countdown > 0 { kova.t("Abbrechen", "Cancel") } else { kova.t("Stoppen", "Stop") }, false, none)
+    arrange(hwnd, style)
+    if countdown > 0 {
+        let _ = kova.win.W.enable(pause(hwnd), 0)
+        let _ = kova.win.W.set_timer(hwnd, 1, 1000, 0)
+    }
+    if countdown > 0 || !quiet {
+        let _ = kova.win.W.show(hwnd, 4)
+        let _ = kova.win.W.update_window(hwnd)
+    }
+    (hwnd, !hidden && !quiet)
+}
+
+priv fn arrange(h: u64, style: u64) needs { kova.win.W, std.Unsafe } {
+    let f = kova.ui.get(style).fonts
+    let area = kova.win.client(h)
+    let (bw, bh, pad) = (f.px(92), f.px(32), f.px(10))
+    kova.ui.place(stop(h), kova.geom.Rect.new(area.w - pad - bw, (area.h - bh) / 2, bw, bh))
+    kova.ui.place(pause(h), kova.geom.Rect.new(area.w - pad - bw - f.px(6) - bh, (area.h - bh) / 2, bh, bh))
+}
+priv fn pause(h: u64) -> u64 needs { kova.win.W } { kova.ui.child(h, kova.ui.id(kova.ui.ICON, PAUSE)) }
+priv fn stop(h: u64) -> u64 needs { kova.win.W } { kova.ui.child(h, kova.ui.id(kova.ui.BUTTON, STOP)) }
+
+/// Outlines `area` (desktop pixels) without covering it.
+pub fn outline(area: kova.geom.Rect) -> u64 needs { kova.win.W, std.sys.Env } {
+    let r = area.inflate(FRAME)
+    let hwnd = kova.win.open("KovaEdge", kova.t("Kova Screen Aufnahmebereich", "Kova Screen recorded area"), 0x080800A8, 0x80000000, r, 0, 0)
+    if hwnd == 0 { return 0 }
+    let ring = kova.win.W.create_rgn(0, 0, r.w, r.h)
+    let hole = kova.win.W.create_rgn(FRAME, FRAME, r.w - FRAME, r.h - FRAME)
+    let _ = kova.win.W.combine_rgn(ring, ring, hole, 4)
+    let _ = kova.win.W.delete_object(hole)
+    // The window owns the region from here on.
+    let _ = kova.win.W.set_region(hwnd, ring, 0)
+    let _ = kova.win.W.set_layered(hwnd, 0, 255, 2)
+    let _ = kova.win.hide_from_captures(hwnd)
+    let _ = kova.win.W.show(hwnd, 4)
+    hwnd
+}
+
+@c_fn("kova_edge_proc")
+pub fn edge_proc(h: u64, m: u32, wp: u64, lp: i64) -> i64 {
+    provide { kova.win.W } {
+        if m == kova.win.WM_ERASEBKGND { return 1 }
+        if m == kova.win.WM_PAINT { kova.win.paint(h) { dc, area => kova.win.fill(dc, area, kova.theme.RECORDING) }; return 0 }
+        kova.win.W.def_proc(h, m, wp, lp)
+    }
+}
+
+@c_fn("kova_bar_proc")
+pub fn proc(h: u64, m: u32, wp: u64, lp: i64) -> i64 {
+    provide { kova.win.W } { provide { std.Unsafe } {
+        if m == kova.win.WM_DRAWITEM { kova.ui.draw(kova.ui.item(lp)); return 1 }
+        let raw = kova.win.state_of(h, m, lp)
+        if raw == 0 { return kova.win.W.def_proc(h, m, wp, lp) }
+        match m {
+            kova.win.WM_NCDESTROY => {
+                let _ = kova.win.W.set_long(h, -21, 0)
+                kova.ui.drop_style(std.hot.box_into_inner<Bar>(raw).style)
+                return 0
+            },
+            kova.win.WM_ERASEBKGND => return 1,
+            kova.win.WM_MOUSEACTIVATE => return 3,
+            // The recording ends through its button, not by closing the window.
+            kova.win.WM_CLOSE => return 0,
+            kova.win.WM_NCHITTEST => { let hit = kova.win.W.def_proc(h, m, wp, lp); return if hit == 1 { 2 } else { hit } },
+            // Windows does not move windows that never take the focus until the button is released.
+            kova.win.WM_MOVING => {
+                let r = std.ffi.Ptr.from_raw<kova.win.Edges>(lp.to_u64()).read()
+                let _ = kova.win.W.set_pos(h, 0, r.l, r.t, 0, 0, 0x15)
+                return 1
+            },
+            _ => {},
+        }
+        let .Some(b) = std.hot.try_box_take<Bar>(raw) else { return kova.win.while_busy(h, m, wp, lp) }
+        let known = b.handle(h, m, wp, lp)
+        std.hot.box_put<Bar>(raw, move b)
+        if known { 0 } else { kova.win.W.def_proc(h, m, wp, lp) }
+    } }
+}
+
+priv fn Bar.handle(mut b: Bar, h: u64, m: u32, wp: u64, lp: i64) -> bool needs { kova.win.W, std.Unsafe } {
+    match m {
+        kova.win.WM_PAINT => { b.paint(h); return true },
+        kova.win.WM_COMMAND => {
+            // Only clicks; the button also reports its focus.
+            if wp >> 16 != 0 { return true }
+            let n = (wp & 0xfff).to_u32()
+            if n == PAUSE || n == STOP { let _ = kova.win.W.post(b.main, kova.msg.ACTION, if n == PAUSE { 13 } else { 8 }, 0) }
+            return true
+        },
+        kova.win.WM_TIMER => {
+            b.countdown -= 1
+            b.text = "${b.countdown}"
+            if b.countdown == 0 {
+                let _ = kova.win.W.kill_timer(h, 1)
+                b.text = "00:00"
+                if b.quiet { let _ = kova.win.W.show(h, 0) }
+                let _ = kova.win.W.set_text(stop(h), kova.win.wide(kova.t("Stoppen", "Stop")))
+                let _ = kova.win.W.enable(pause(h), 1)
+                let _ = kova.win.W.post(b.main, kova.msg.COUNTDOWN, 0, 0)
+            }
+        },
+        kova.msg.BAR_TIME => b.text = kova.recorder.clock(wp),
+        kova.msg.BAR_STATE => {
+            b.phase = wp
+            for c in [pause(h), stop(h)] { let _ = kova.win.W.enable(c, if wp == 2 { 0 } else { 1 }) }
+            kova.ui.set_icon(pause(h), if wp == 1 { 0xE768 } else { 0xE769 })
+            let _ = kova.win.W.set_text(pause(h), kova.win.wide(if wp == 1 { kova.t("Fortsetzen", "Resume") } else { "Pause" }))
+        },
+        kova.win.WM_DPICHANGED => {
+            kova.ui.resize(b.style, (wp & 0xffff).to_u32())
+            let r = std.ffi.Ptr.from_raw<kova.win.Edges>(lp.to_u64()).read().rect()
+            let _ = kova.win.W.set_pos(h, 0, r.x, r.y, r.w, r.h, 0x14)
+            arrange(h, b.style)
+        },
+        _ => return false,
+    }
+    // The buttons draw themselves, so only the text side changes.
+    let _ = kova.win.W.invalidate_all(h, 0, 0)
+    true
+}
+
+priv fn Bar.paint(b: Bar, h: u64) needs { kova.win.W, std.Unsafe } {
+    let s = kova.ui.get(b.style)
+    let (c, f) = (s.look, s.fonts)
+    let counting = b.countdown > 0
+    kova.win.paint_on(h) { on, area =>
+        kova.win.fill(on.dc, area, c.raised)
+        let dot = f.px(10)
+        let tone = if b.phase == 0 && !counting { kova.theme.RECORDING } else { c.warning }
+        kova.win.round(on, kova.geom.Rect.new(f.px(16), (area.h - dot) / 2, dot, dot), dot / 2, tone, tone)
+        let (x, w) = (f.px(36), area.w - f.px(36 + 150))
+        kova.win.text(on.dc, if counting { kova.t("Start in ${b.text}", "Starts in ${b.text}") } else { b.text }, kova.geom.Rect.new(x, f.px(7), w, f.px(20)), f.strong, c.text, kova.win.LEFT)
+        let state = match b.phase { 1 => kova.t("Pausiert", "Paused"), 2 => kova.t("Wird gespeichert …", "Saving …"), _ => b.info.clone() }
+        kova.win.text(on.dc, state, kova.geom.Rect.new(x, f.px(27), w, f.px(17)), f.small, c.secondary, kova.win.LEFT)
+    }
+}

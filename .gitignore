@@ -1,24 +1,6 @@
-# Rust
-/target/
-**/*.rs.bk
-*.pdb
-
-# Node / frontend
-node_modules/
-ui/dist/
-.vite/
-*.tsbuildinfo
-
-# Tauri
-apps/kova-screen/gen/
-apps/kova-screen/target/
-
-# Packaging output
-/dist/
-/artifacts/
-/output/playwright/
-*.msi
-*.exe.sig
+# Tools and build output
+/.toolchain/
+/build/
 
 # Local state that must never be committed
 *.local
@@ -37,6 +19,3 @@ secrets.json
 .DS_Store
 Thumbs.db
 desktop.ini
-
-# Frontend build output and lockfile-adjacent noise
-ui/node_modules/

@@ -1,0 +1,424 @@
+/// The capture selector: one window per display that shows the frozen desktop. Only changed areas are recomposed.
+namespace kova.overlay
+
+priv const TILE_H: i32 = 256
+/// Source pixels per side of the magnifier; odd, so one is in the middle.
+priv const SPAN: i32 = 17
+
+/// What the user chose. Rectangles are virtual-desktop pixels.
+pub enum Picked {
+    Cancelled,
+    Image { image: kova.pixels.Bitmap, area: kova.geom.Rect },
+    Window { hwnd: u64 },
+    Region { area: kova.geom.Rect },
+    Display { area: kova.geom.Rect },
+}
+
+@derive(Copy) struct Pane { hwnd: u64, mon: kova.screen.Monitor, frozen: kova.win.Surface, fonts: kova.win.Fonts }
+
+pub struct Overlay {
+    priv main: u64,
+    priv done_msg: u32,
+    priv panes: Vec<Pane>,
+    priv windows: Vec<kova.screen.Window>,
+    priv sel: kova.select.Selector,
+    priv last: Option<kova.geom.Rect>,
+    /// What will be recorded, for the tool bar.
+    priv what: str,
+    priv look: kova.theme.Palette,
+    priv hover: Option<kova.screen.Window>,
+    priv note: str,
+    priv tile: kova.win.Surface,
+    /// What is on screen: the bright area and the panels above it.
+    priv lit: kova.geom.Rect,
+    priv panels: Vec<Panel>,
+    /// Where the crosshair is drawn.
+    priv cross: Option<kova.geom.Point>,
+    priv done: Option<Picked>,
+}
+
+@derive(Copy, Eq) enum Kind { Hint, Size, Lens, Grip, Tools, Start, Cancel }
+@derive(Copy, Eq) struct Panel { kind: Kind, r: kova.geom.Rect }
+
+shareable extern service Proc { @c_symbol("kova_overlay_proc") fn proc() -> std.ffi.CFn<u64>; }
+
+pub fn register() needs { kova.win.W, Proc, std.Unsafe } { kova.win.register("KovaOverlay", Proc.proc(), 0, 0) }
+
+/// Freezes the desktop and shows the selector. `main` receives `done_msg` with the returned handle in `lParam`;
+/// it then has to call `finish`.
+pub fn open(main: u64, done_msg: u32, adjustable: bool, with_pointer: bool, last: Option<kova.geom.Rect>, what: str, look: kova.theme.Palette) -> u64
+    needs { kova.win.W, kova.screen.Threads, std.Unsafe } fails { kova.Fault } {
+    let cursor = kova.screen.cursor()
+    let mons = kova.screen.monitors()
+    if mons.is_empty() { fail kova.Fault { text: kova.t("Kein Monitor gefunden.", "No display was found.") } }
+    let grabs = kova.screen.grab([m.area for m in mons], with_pointer)?
+    let windows = kova.screen.windows()
+    let widest: i32 = 0
+    for m in mons { widest = kova.geom.max(widest, m.area.w) }
+    let tile = kova.win.Surface.new(widest, TILE_H) catch { kova.Fault { text } => { grabs.abandon(); fail kova.Fault { text } } }
+    let zero = kova.geom.Rect.new(0, 0, 0, 0)
+    let raw = std.hot.box_new<Overlay>(Overlay {
+        main, done_msg, panes: [], windows, sel: kova.select.Selector.new(kova.screen.desktop(mons), cursor, adjustable),
+        last, what: what.clone(), look, hover: .None, note: "", tile, lit: zero, panels: [], cross: .None, done: .None,
+    })
+    // Creating the windows overlaps with the screen reads. They stay hidden, so no read can contain them.
+    let hwnds: Vec<u64> = []
+    for m in mons {
+        let h = kova.win.open("KovaOverlay", "Kova Screen", 0x88, 0x80000000, m.area, 0, raw)
+        // No fade: the frozen image must replace the desktop in one frame.
+        let on: u32 = 1
+        let _ = kova.win.W.dwm_set(h, 3, mut on, 4)
+        hwnds.push(h)
+    }
+    let ok = true
+    let left: Vec<u64> = [i for i in 0..mons.len()]
+    while !left.is_empty() {
+        let i = grabs.next(mut left)
+        ok = grabs.finish(i) && ok
+        let pane = Pane { hwnd: hwnds[i], mon: mons[i], frozen: grabs.surfaces[i], fonts: kova.win.Fonts.new(mons[i].dpi) }
+        let _ = std.hot.try_with_box_mut<Overlay, bool>(raw) { mut o => o.panes.push(pane); true }
+    }
+    grabs.close()
+    if !ok {
+        let _ = finish(raw)
+        fail kova.Fault { text: kova.t("Windows hat das Lesen des Bildschirms verweigert.", "Windows did not allow reading the screen.") }
+    }
+    let o = std.hot.box_take<Overlay>(raw)
+    o.update()
+    std.hot.box_put<Overlay>(raw, move o)
+    let front: u64 = 0
+    for i in 0..mons.len() {
+        let _ = kova.win.W.set_pos(hwnds[i], -1, 0, 0, 0, 0, 0x0053)
+        let _ = kova.win.W.update_window(hwnds[i])
+        if mons[i].area.contains(cursor) { front = i }
+    }
+    kova.win.focus(hwnds[front])
+    raw
+}
+
+/// Closes the selector and returns the choice.
+pub fn finish(raw: u64) -> Picked needs { kova.win.W } {
+    let o = std.hot.box_into_inner<Overlay>(raw)
+    for p in o.panes { let _ = kova.win.W.set_long(p.hwnd, -21, 0) }
+    for p in o.panes {
+        let _ = kova.win.W.destroy_window(p.hwnd)
+        p.frozen.free()
+        p.fonts.free()
+    }
+    o.tile.free()
+    let Overlay { done, .. } = move o
+    match move done { .Some(p) => p, .None => .Cancelled }
+}
+
+@c_fn("kova_overlay_proc")
+pub fn proc(h: u64, m: u32, wp: u64, lp: i64) -> i64 {
+    provide { kova.win.W, kova.win.Kernels } { provide { std.Unsafe, kova.win.Com } {
+        let raw = kova.win.state_of(h, m, lp)
+        if raw == 0 { return kova.win.W.def_proc(h, m, wp, lp) }
+        let .Some(o) = std.hot.try_box_take<Overlay>(raw) else { return kova.win.while_busy(h, m, wp, lp) }
+        let before = o.done is .Some(_)
+        let reply = if before { Option<i64>.None } else { o.handle(h, m, wp, lp) }
+        let post = !before && o.done is .Some(_)
+        let (main, msg) = (o.main, o.done_msg)
+        std.hot.box_put<Overlay>(raw, move o)
+        if post { let _ = kova.win.W.post(main, msg, 0, raw.to_i64()) }
+        match reply { .Some(v) => v, .None => kova.win.W.def_proc(h, m, wp, lp) }
+    } }
+}
+
+priv fn Overlay.handle(mut o: Overlay, h: u64, m: u32, wp: u64, lp: i64) -> Option<i64> needs { kova.win.W, kova.win.Com, kova.win.Kernels, std.Unsafe } {
+    match m {
+        kova.win.WM_ERASEBKGND => return .Some(1),
+        kova.win.WM_PAINT => o.paint(h),
+        kova.win.WM_LBUTTONDOWN => {
+            match o.button_at(o.spot(h, lp)) {
+                .Start => { if o.sel.rect is .Some(r) { o.choose(r) }; return .Some(0) },
+                .Cancel => { o.done = .Some(.Cancelled); return .Some(0) },
+                .Tools => return .Some(0),
+                _ => {},
+            }
+            let _ = kova.win.W.set_capture(h)
+            o.hover = .None
+            o.sel.press(o.spot(h, lp))
+            o.update()
+        },
+        kova.win.WM_MOUSEMOVE => {
+            o.sel.motion(o.spot(h, lp))
+            o.hover = if o.sel.selection() is .None && o.sel.drag is .None { o.window_at(o.sel.cursor) } else { .None }
+            o.update()
+        },
+        kova.win.WM_LBUTTONUP => {
+            if o.sel.drag is .None { return .Some(0) }
+            let what = o.sel.release(o.spot(h, lp))
+            let _ = kova.win.W.release_capture()
+            match what {
+                .Region { r } => o.choose(r),
+                .Click => { if o.window_at(o.sel.cursor) is .Some(w) { o.done = .Some(.Window { hwnd: w.hwnd }) } else { o.update() } },
+                .Pending => o.update(),
+            }
+        },
+        // The button went up elsewhere, for example behind a system dialog.
+        kova.win.WM_CAPTURECHANGED => { o.sel.drag = .None; o.update() },
+        kova.win.WM_KEYDOWN => o.key(wp.to_u32()),
+        kova.win.WM_RBUTTONDOWN | kova.win.WM_CLOSE | kova.win.WM_DISPLAYCHANGE => o.done = .Some(.Cancelled),
+        kova.win.WM_SETCURSOR => { let _ = kova.win.W.set_cursor(kova.win.W.load_cursor(0, o.pointer_shape())) },
+        kova.win.WM_DPICHANGED => {},
+        _ => return .None,
+    }
+    .Some(0)
+}
+
+/// The desktop position of a mouse message.
+priv fn Overlay.spot(o: Overlay, h: u64, lp: i64) -> kova.geom.Point {
+    let (x, y) = (kova.win.lo_i16(lp), kova.win.hi_i16(lp))
+    for p in o.panes { if p.hwnd == h { return kova.geom.Point { x: p.mon.area.x + x, y: p.mon.area.y + y } } }
+    o.sel.cursor
+}
+
+priv fn Overlay.window_at(o: Overlay, p: kova.geom.Point) -> Option<kova.screen.Window> {
+    for w in o.windows { if w.area.contains(p) { return .Some(w) } }
+    .None
+}
+
+/// The tool bar part under `p`; `Lens` stands for none.
+priv fn Overlay.button_at(o: Overlay, p: kova.geom.Point) -> Kind {
+    let found: Kind = .Lens
+    for x in o.panels { if (x.kind is .Tools | .Start | .Cancel) && x.r.contains(p) { found = x.kind } }
+    found
+}
+
+priv fn Overlay.pane_at(o: Overlay, p: kova.geom.Point) -> u64 {
+    for i in 0..o.panes.len() { if o.panes[i].mon.area.contains(p) { return i } }
+    0
+}
+
+priv fn Overlay.pointer_shape(o: Overlay) -> u64 {
+    if o.sel.drag is .None && !(o.button_at(o.sel.cursor) is .Lens) { return 32512 }
+    let g: Option<kova.select.Grip> = match o.sel.drag { .Adjust { grip } => .Some(grip), _ => if o.sel.rect is .Some(r) { kova.select.grip_at(r, o.sel.cursor) } else { .None } }
+    match g {
+        .Some(g) => if g.ex == 0 && g.ey == 0 { 32646 } else if g.ex == 0 { 32645 } else if g.ey == 0 { 32644 } else if g.ex == g.ey { 32642 } else { 32643 },
+        .None => 32515,
+    }
+}
+
+priv fn Overlay.choose(mut o: Overlay, area: kova.geom.Rect) needs { kova.win.W } {
+    o.done = if o.sel.adjustable { .Some(.Region { area }) } else { .Some(.Image { image: kova.screen.join([p.mon.area for p in o.panes], [p.frozen for p in o.panes], area), area }) }
+}
+
+priv fn Overlay.key(mut o: Overlay, vk: u32) needs { kova.win.W, std.Unsafe } {
+    let step: i32 = if kova.win.W.key_state(16) < 0 { 10 } else { 1 }
+    match vk {
+        0x1B => o.done = .Some(.Cancelled),
+        0x0D => {
+            if o.sel.drag is .New { .. } | .Adjust { .. } { return }
+            if o.sel.rect is .Some(r) { o.choose(r); return }
+            let area = o.panes[o.pane_at(o.sel.cursor)].mon.area
+            if o.sel.adjustable { o.done = .Some(.Display { area }) } else { o.choose(area) }
+        },
+        0x20 => {
+            let .Some(r) = o.last else { o.note = kova.t("Es gibt noch keinen letzten Bereich.", "There is no last region yet."); o.update(); return }
+            // The displays may have changed since the region was used.
+            let part = r.intersect(o.sel.desktop)
+            if part.w >= kova.select.MIN_SIZE && part.h >= kova.select.MIN_SIZE { o.choose(part) }
+        },
+        0x43 => {
+            let hex = kova.pixels.hex(o.color())
+            o.note = try { kova.clipboard.set_text(o.main, hex)?; kova.t("$hex kopiert", "$hex copied") } catch { kova.Fault { .. } => kova.t("Farbe nicht kopiert. Drücke C noch einmal.", "Color not copied. Press C again.") }
+            o.update()
+        },
+        0x25 => o.nudge(-step, 0),
+        0x26 => o.nudge(0, -step),
+        0x27 => o.nudge(step, 0),
+        0x28 => o.nudge(0, step),
+        _ => {},
+    }
+}
+
+priv fn Overlay.nudge(mut o: Overlay, dx: i32, dy: i32) needs { kova.win.W } {
+    if o.sel.selection() is .None && o.sel.drag is .None { return }
+    o.sel.nudge(dx, dy)
+    o.update()
+}
+
+priv fn Overlay.color(o: Overlay) -> u32 needs { std.Unsafe } {
+    let p = o.panes[o.pane_at(o.sel.cursor)]
+    p.frozen.pixel(o.sel.cursor.x - p.mon.area.x, o.sel.cursor.y - p.mon.area.y)
+}
+
+// Layout
+
+priv fn Overlay.hint(o: Overlay) -> str needs { kova.win.W } {
+    if !o.note.is_empty() { return o.note.clone() }
+    if o.sel.rect is .Some(_) { return kova.t("Ziehen: verschieben oder Größe ändern  ·  Pfeile: 1 px  ·  Umschalt: 10 px  ·  Enter: starten  ·  Esc: abbrechen", "Drag: move or resize  ·  Arrows: 1 px  ·  Shift: 10 px  ·  Enter: start  ·  Esc: cancel") }
+    kova.t("Ziehen: Bereich  ·  Klick: Fenster  ·  Enter: Monitor  ·  Leertaste: letzter Bereich  ·  C: Farbe kopieren  ·  Esc: abbrechen", "Drag: region  ·  Click: window  ·  Enter: display  ·  Space: last region  ·  C: copy color  ·  Esc: cancel")
+}
+
+priv fn Overlay.layout(o: Overlay) -> (kova.geom.Rect, Vec<Panel>) needs { kova.win.W } {
+    let pane = o.panes[o.pane_at(o.sel.cursor)]
+    let (area, dpi) = (pane.mon.area, pane.mon.dpi)
+    let out: Vec<Panel> = []
+    let lit = o.sel.selection() ?? if o.hover is .Some(w) { w.area } else { kova.geom.Rect.new(0, 0, 0, 0) }
+    let size = kova.geom.Rect.new(0, 0, 0, 0)
+    if !lit.is_empty() {
+        let home = o.panes[o.pane_at(kova.geom.Point { x: lit.x, y: lit.bottom() - 1 })].mon
+        let (w, h, gap) = (kova.geom.dp(118, home.dpi), kova.geom.dp(24, home.dpi), kova.geom.dp(8, home.dpi))
+        let y = if lit.bottom() + gap + h > home.area.bottom() { lit.y - gap - h } else { lit.bottom() + gap }
+        size = kova.geom.Rect.new(kova.geom.clamp(lit.x, home.area.x, home.area.right() - w), kova.geom.clamp(y, home.area.y, home.area.bottom() - h), w, h)
+    }
+    if o.sel.drag is .None {
+        let (tw, _) = kova.win.measure(o.tile.dc, o.hint(), pane.fonts.small, 0)
+        let w = kova.geom.min(tw + kova.geom.dp(28, dpi), area.w)
+        out.push(Panel { kind: .Hint, r: kova.geom.Rect.new(area.x + (area.w - w) / 2, area.y + kova.geom.dp(12, dpi), w, kova.geom.dp(30, dpi)) })
+    }
+    if !size.is_empty() { out.push(Panel { kind: .Size, r: size }) }
+    if o.sel.rect is .Some(r) {
+        let s = kova.geom.dp(9, dpi)
+        for (x, y) in [(0i32, 0i32), (1, 0), (2, 0), (0, 1), (2, 1), (0, 2), (1, 2), (2, 2)] {
+            out.push(Panel { kind: .Grip, r: kova.geom.Rect.new(r.x + (r.w - 1) * x / 2 - s / 2, r.y + (r.h - 1) * y / 2 - s / 2, s, s) })
+        }
+        if o.sel.drag is .None { o.tools(r, size, mut out) }
+    }
+    if o.sel.rect is .None || !(o.sel.drag is .None) {
+        // Integer zoom, plus two lines for the color.
+        let (zoom, gap) = (kova.geom.max(8, kova.geom.dp(8, dpi)), kova.geom.dp(24, dpi))
+        let w = SPAN * zoom + 2
+        let h = w + kova.geom.dp(46, dpi)
+        let c = o.sel.cursor
+        let x = if c.x + gap + w > area.right() { c.x - gap - w } else { c.x + gap }
+        let y = if c.y + gap + h > area.bottom() { c.y - gap - h } else { c.y + gap }
+        out.push(Panel { kind: .Lens, r: kova.geom.Rect.new(kova.geom.clamp(x, area.x, area.right() - w), kova.geom.clamp(y, area.y, area.bottom() - h), w, h) })
+    }
+    (lit, out)
+}
+
+/// The bar with format, Start and Cancel: below the selection, above it, or inside when neither fits.
+priv fn Overlay.tools(o: Overlay, r: kova.geom.Rect, size: kova.geom.Rect, mut out: Vec<Panel>) needs { kova.win.W } {
+    let home = o.panes[o.pane_at(kova.geom.Point { x: r.x + r.w / 2, y: r.y + r.h / 2 })]
+    let (area, f) = (home.mon.area, home.fonts)
+    let (w, h, gap, pad) = (f.px(330), f.px(48), f.px(10), f.px(8))
+    let x = kova.geom.clamp(r.x + (r.w - w) / 2, area.x + gap, area.right() - w - gap)
+    let y = r.bottom() + gap
+    if kova.geom.Rect.new(x, y, w, h).intersect(size).area() > 0 { y = size.bottom() + gap }
+    if y + h > area.bottom() { y = r.y - gap - h }
+    if y < area.y { y = r.bottom() - gap - h }
+    out.push(Panel { kind: .Tools, r: kova.geom.Rect.new(x, y, w, h) })
+    let (bw, bh) = (f.px(92), h - 2 * pad)
+    out.push(Panel { kind: .Start, r: kova.geom.Rect.new(x + w - 2 * (bw + pad), y + pad, bw, bh) })
+    out.push(Panel { kind: .Cancel, r: kova.geom.Rect.new(x + w - bw - pad, y + pad, bw, bh) })
+}
+
+/// The two lines of the crosshair on the display under the pointer.
+priv fn Overlay.lines(o: Overlay, at: Option<kova.geom.Point>) -> Vec<kova.geom.Rect> {
+    let c = at ?? return []
+    let a = o.panes[o.pane_at(c)].mon.area
+    [kova.geom.Rect.new(a.x, c.y, a.w, 1), kova.geom.Rect.new(c.x, a.y, 1, a.h)]
+}
+
+/// Compares the wanted picture with the shown one and invalidates the difference.
+priv fn Overlay.update(mut o: Overlay) needs { kova.win.W } {
+    let (lit, panels) = o.layout()
+    if lit != o.lit {
+        for r in o.lit.minus(lit) { o.damage(r) }
+        for r in lit.minus(o.lit) { o.damage(r) }
+        for r in [o.lit, lit] {
+            for side in [kova.geom.Rect.new(r.x, r.y, r.w, 2), kova.geom.Rect.new(r.x, r.bottom() - 2, r.w, 2), kova.geom.Rect.new(r.x, r.y, 2, r.h), kova.geom.Rect.new(r.right() - 2, r.y, 2, r.h)] { o.damage(side) }
+        }
+    }
+    let cross: Option<kova.geom.Point> = if o.sel.rect is .None { .Some(o.sel.cursor) } else { .None }
+    if cross != o.cross {
+        for at in [o.cross, cross] { for r in o.lines(at) { o.damage(r) } }
+        o.cross = cross
+    }
+    // Panel texts depend on more than their place, so panels are always redrawn.
+    for p in o.panels { o.damage(p.r) }
+    for p in panels { o.damage(p.r) }
+    o.lit = lit
+    o.panels = move panels
+}
+
+priv fn Overlay.damage(o: Overlay, r: kova.geom.Rect) needs { kova.win.W } {
+    for p in o.panes {
+        let part = r.intersect(p.mon.area)
+        if !part.is_empty() { let _ = kova.win.W.invalidate(p.hwnd, kova.win.edges(part.offset(-p.mon.area.x, -p.mon.area.y)), 0) }
+    }
+}
+
+// Painting
+
+priv fn Overlay.paint(o: Overlay, h: u64) needs { kova.win.W, kova.win.Com, kova.win.Kernels, std.Unsafe } {
+    let dirty = kova.win.dirty_rects(h)
+    let ps = kova.win.Paint { dc: 0, erase: 0, area: kova.win.Edges { l: 0, t: 0, r: 0, b: 0 }, restore: 0, inc: 0, r0: 0, r1: 0, r2: 0, r3: 0, pad: 0 }
+    let dc = kova.win.W.begin_paint(h, mut ps)
+    for p in o.panes {
+        if p.hwnd != h { continue }
+        for r in dirty {
+            let y = r.y
+            while y < r.bottom() {
+                let part = kova.geom.Rect.new(r.x, y, r.w, kova.geom.min(TILE_H, r.bottom() - y))
+                o.compose(p, part)
+                let _ = kova.win.W.blit(dc, part.x, part.y, part.w, part.h, o.tile.dc, 0, 0, kova.win.SRCCOPY)
+                y += TILE_H
+            }
+        }
+    }
+    let _ = kova.win.W.end_paint(h, ps)
+}
+
+/// Draws `part` (pane coordinates) into the top left of the tile.
+priv fn Overlay.compose(o: Overlay, p: Pane, part: kova.geom.Rect) needs { kova.win.W, kova.win.Com, kova.win.Kernels, std.Unsafe } {
+    let _ = kova.win.W.gdi_flush()
+    let lit = o.lit.offset(-p.mon.area.x, -p.mon.area.y)
+    for r in part.minus(lit) { p.frozen.transfer(r, o.tile, r.x - part.x, r.y - part.y, .Dim) }
+    let bright = part.intersect(lit)
+    p.frozen.transfer(bright, o.tile, bright.x - part.x, bright.y - part.y, .Plain)
+    let (dx, dy) = (-p.mon.area.x - part.x, -p.mon.area.y - part.y)
+    let dc = o.tile.dc
+    let (c, f) = (o.look, p.fonts)
+    let _ = kova.win.W.gdi_flush()
+    for line in o.lines(o.cross) { kova.win.tint(o.tile, line.intersect(part.offset(p.mon.area.x, p.mon.area.y)).offset(dx, dy), kova.theme.SELECTION, 120) }
+    if !o.lit.is_empty() { kova.win.frame(dc, o.lit.offset(dx, dy), if p.mon.dpi >= 144 { 2 } else { 1 }, kova.theme.SELECTION) }
+    for item in o.panels {
+        if item.r.intersect(part.offset(p.mon.area.x, p.mon.area.y)).is_empty() { continue }
+        let r = item.r.offset(dx, dy)
+        match item.kind {
+            .Hint => { kova.win.round(o.tile, r, f.px(6), c.raised, c.stroke); kova.win.text(dc, o.hint(), r, f.small, c.text, kova.win.CENTER) },
+            .Size => { kova.win.round(o.tile, r, f.px(5), c.raised, c.stroke); kova.win.text(dc, "${o.lit.w} × ${o.lit.h} px", r, f.small, c.text, kova.win.CENTER) },
+            .Grip => kova.win.round(o.tile, r, r.w / 2, 0xFFFFFF, kova.theme.SELECTION),
+            .Tools => {
+                kova.win.round(o.tile, r, f.px(8), c.raised, c.stroke)
+                kova.win.text(dc, o.what, kova.geom.Rect.new(r.x + f.px(14), r.y + f.px(5), f.px(110), f.px(20)), f.strong, c.text, kova.win.LEFT)
+                kova.win.text(dc, "${o.lit.w} × ${o.lit.h} px", kova.geom.Rect.new(r.x + f.px(14), r.y + f.px(25), f.px(110), f.px(17)), f.small, c.secondary, kova.win.LEFT)
+            },
+            .Start => { kova.win.round(o.tile, r, f.px(5), c.accent, c.accent); kova.win.text(dc, kova.t("Starten", "Start"), r, f.body, c.on_accent, kova.win.CENTER) },
+            .Cancel => { kova.win.round(o.tile, r, f.px(5), c.button, c.stroke); kova.win.text(dc, kova.t("Abbrechen", "Cancel"), r, f.body, c.text, kova.win.CENTER) },
+            .Lens => o.lens(p, r),
+        }
+    }
+}
+
+priv fn Overlay.lens(o: Overlay, p: Pane, r: kova.geom.Rect) needs { kova.win.W, std.Unsafe } {
+    let (dc, look, f) = (o.tile.dc, o.look, p.fonts)
+    let zoom = (r.w - 2) / SPAN
+    kova.win.fill(dc, r, look.raised)
+    let (cx, cy) = (o.sel.cursor.x - p.mon.area.x, o.sel.cursor.y - p.mon.area.y)
+    let want = kova.geom.Rect.new(cx - SPAN / 2, cy - SPAN / 2, SPAN, SPAN)
+    let have = want.intersect(kova.geom.Rect.new(0, 0, p.frozen.w, p.frozen.h))
+    let _ = kova.win.W.stretch_mode(dc, 3)
+    let _ = kova.win.W.stretch(dc, r.x + 1 + (have.x - want.x) * zoom, r.y + 1 + (have.y - want.y) * zoom, have.w * zoom, have.h * zoom, p.frozen.dc, have.x, have.y, have.w, have.h, kova.win.SRCCOPY)
+    let _ = kova.win.W.gdi_flush()
+    for i in 1..SPAN {
+        kova.win.tint(o.tile, kova.geom.Rect.new(r.x + 1 + i * zoom, r.y + 1, 1, SPAN * zoom), 0x808080, 60)
+        kova.win.tint(o.tile, kova.geom.Rect.new(r.x + 1, r.y + 1 + i * zoom, SPAN * zoom, 1), 0x808080, 60)
+    }
+    kova.win.frame(dc, r, 1, look.stroke)
+    let mid = kova.geom.Rect.new(r.x + 1 + SPAN / 2 * zoom, r.y + 1 + SPAN / 2 * zoom, zoom + 1, zoom + 1)
+    kova.win.frame(dc, mid.inflate(1), 1, 0x000000)
+    kova.win.frame(dc, mid, 1, kova.theme.SELECTION)
+    let c = o.color()
+    let (pad, chip, top) = (f.px(10), f.px(26), r.y + r.w)
+    let swatch = kova.geom.Rect.new(r.x + pad, top + (r.h - r.w - chip) / 2, chip, chip)
+    kova.win.round(o.tile, swatch, f.px(4), c & 0xffffff, look.stroke)
+    let x = swatch.right() + f.px(9)
+    kova.win.text(dc, kova.pixels.hex(c), kova.geom.Rect.new(x, top + f.px(5), r.right() - x, f.px(19)), f.strong, look.text, kova.win.LEFT)
+    kova.win.text(dc, "${c >> 16 & 0xff}, ${c >> 8 & 0xff}, ${c & 0xff}", kova.geom.Rect.new(x, top + f.px(24), r.right() - x, f.px(17)), f.small, look.secondary, kova.win.LEFT)
+}

@@ -1,0 +1,83 @@
+/// HTTPS through WinHTTP: certificates, TLS and proxies are handled by Windows.
+namespace kova.http
+
+pub const AGENT: str = "KovaScreen/1.0.0"
+priv const MAX_REPLY: u64 = 65_536
+
+shareable extern service Net {
+    fn open(@ptr agent: [u16], proxy: u32, a: u64, b: u64, flags: u32) -> u64 = "WinHttpOpen";
+    fn timeouts(h: u64, resolve: i32, connect: i32, send: i32, receive: i32) -> i32 = "WinHttpSetTimeouts";
+    fn connect(h: u64, @ptr host: [u16], port: u16, x: u32) -> u64 = "WinHttpConnect";
+    fn request(c: u64, @ptr verb: [u16], @ptr path: [u16], version: u64, referrer: u64, types: u64, flags: u32) -> u64 = "WinHttpOpenRequest";
+    fn option(h: u64, what: u32, mut v: u32, n: u32) -> i32 = "WinHttpSetOption";
+    fn send(h: u64, @ptr headers: [u16], n: u32, body: u64, body_n: u32, total: u32, ctx: u64) -> i32 = "WinHttpSendRequest";
+    fn write(h: u64, @ptr data: [u8], n: u32, mut done: u32) -> i32 = "WinHttpWriteData";
+    fn receive(h: u64, x: u64) -> i32 = "WinHttpReceiveResponse";
+    fn header(h: u64, what: u32, name: u64, mut v: u32, mut n: u32, index: u64) -> i32 = "WinHttpQueryHeaders";
+    fn read(h: u64, @ptr mut data: [u8], n: u32, mut got: u32) -> i32 = "WinHttpReadData";
+    fn close(h: u64) -> i32 = "WinHttpCloseHandle";
+}
+
+pub struct Address { pub secure: bool, pub host: str, pub port: u16, pub path: str }
+
+pub fn Address.parse(url: str) -> Option<Address> {
+    let secure = url.starts_with("https://")
+    if !secure && !url.starts_with("http://") { return .None }
+    let rest = url[if secure { 8 } else { 7 }..url.len()].clone()
+    let slash = std.text.find(rest, "/") ?? rest.len()
+    let authority = rest[0..slash].clone()
+    // Credentials in a link would hide the real host.
+    if authority.contains("@") || authority.is_empty() { return .None }
+    let colon = std.text.find(authority, ":") ?? authority.len()
+    let port = if colon < authority.len() { std.text.parse_u64(authority[colon + 1..authority.len()]) ?? 0 } else if secure { 443 } else { 80 }
+    if port == 0 || port > 65_535 || colon == 0 { return .None }
+    .Some(Address { secure, host: authority[0..colon].clone(), port: port.to_u16(), path: if slash == rest.len() { "/" } else { rest[slash..rest.len()].clone() } })
+}
+
+/// One request with an overall deadline. Returns the status and at most 64 KiB of the reply.
+pub fn call(verb: str, url: str, content_type: str, body: [u8], seconds: u32) -> (u32, Vec<u8>) needs { Net, kova.win.W } fails { kova.Fault } {
+    let a = Address.parse(url) ?? fail kova.Fault { text: kova.t("Die Adresse ist ungültig.", "The address is not valid.") }
+    let session = Net.open(kova.win.wide(AGENT), 4, 0, 0, 0)
+    let conn = if session == 0 { 0 } else { Net.connect(session, kova.win.wide(a.host), a.port, 0) }
+    let req = if conn == 0 { 0 } else { Net.request(conn, kova.win.wide(verb), kova.win.wide(a.path), 0, 0, 0, if a.secure { 0x00800000 } else { 0 }) }
+    defer { for h in [req, conn, session] { if h != 0 { let _ = Net.close(h) } } }
+    if req == 0 { fail explain(kova.win.W.last_error()) }
+    let _ = Net.timeouts(session, 15_000, 15_000, 30_000, 60_000)
+    let _ = Net.timeouts(req, 15_000, 15_000, 30_000, 60_000)
+    // No cookies and no redirects: a redirect could send the file and the key to another host.
+    let off: u32 = 3
+    if Net.option(req, 63, mut off, 4) == 0 { fail explain(kova.win.W.last_error()) }
+    let end = kova.win.now_ms() + seconds.to_f64() * 1000.0
+    let head = if content_type.is_empty() { "" } else { "Content-Type: $content_type\r\n" }
+    if Net.send(req, kova.win.wide(head), if head.is_empty() { 0 } else { 0xffffffff }, 0, 0, body.len().to_u32(), 0) == 0 { fail explain(kova.win.W.last_error()) }
+    let at: u64 = 0
+    while at < body.len() {
+        if kova.win.now_ms() > end { fail explain(12002) }
+        let n = std.num.min(body.len() - at, 65_536)
+        let done: u32 = 0
+        if Net.write(req, body[at..at + n], n.to_u32(), mut done) == 0 { fail explain(kova.win.W.last_error()) }
+        at += done.to_u64()
+    }
+    if Net.receive(req, 0) == 0 { fail explain(kova.win.W.last_error()) }
+    let (status, size) = (0u32, 4u32)
+    if Net.header(req, 0x20000013, 0, mut status, mut size, 0) == 0 { fail explain(kova.win.W.last_error()) }
+    let out: Vec<u8> = []
+    let buf: Vec<u8> = Vec.filled(8192, 0u8)
+    while out.len() < MAX_REPLY {
+        if kova.win.now_ms() > end { fail explain(12002) }
+        let got: u32 = 0
+        if Net.read(req, mut buf, 8192, mut got) == 0 { fail explain(kova.win.W.last_error()) }
+        if got == 0 { break }
+        out.push_bytes(buf[0..got.to_u64()])
+    }
+    (status, out)
+}
+
+pub fn explain(code: u32) -> kova.Fault needs { kova.win.W } {
+    kova.Fault { text: match code {
+        12002 => kova.t("Der Upload hat zu lange gedauert.", "The upload timed out."),
+        12007 | 12029 | 12030 => kova.t("vgy.me ist nicht erreichbar. Prüfe deine Internetverbindung.", "Could not reach vgy.me. Check your internet connection."),
+        12175 | 12037 | 12038 | 12044 | 12045 | 12057 | 12157 | 12169 | 12170 => kova.t("Die sichere Verbindung zu vgy.me kam nicht zustande.", "The secure connection to vgy.me could not be established."),
+        _ => kova.t("vgy.me ist nicht erreichbar (WinHTTP $code).", "Could not reach vgy.me (WinHTTP $code)."),
+    } }
+}

@@ -1,0 +1,787 @@
+/// The history page: a grid or list of captures. Only visible entries are drawn and only their thumbnails are loaded.
+namespace kova.gallery
+
+struct View {
+    main: u64, parent: u64, hwnd: u64, shelf: u64, style: u64, ctx: kova.capture.Ctx, items: Vec<Item>,
+    /// Indices into `items` that pass filter and search, in the chosen order.
+    shown: Vec<u64>, loaded: bool = false,
+    list: bool, sort: u32, filter: u32 = 1, query: str,
+    /// Positions in `shown`; -1 is none. Shift selects from `anchor` to `lead`.
+    lead: i64 = -1, anchor: i64 = -1, hover: i64 = -1, quick: i32 = -1,
+    scroll: i32 = 0, cols: i32 = 1, cell_w: i32 = 1, cell_h: i32 = 1, tall: i32 = 0,
+    status: str, problem: bool = false,
+    /// Waits for a click on Yes or No.
+    ask: Option<Act> = .None,
+    thumbs: Vec<(i64, u64)>, loading: bool = false, round: u64 = 1,
+    /// A reload that arrived while the list was being read.
+    reading: bool = false, stale: bool = false,
+}
+
+shareable extern service Proc {
+    @c_symbol("kova_gallery_proc") fn proc() -> std.ffi.CFn<u64>;
+    fn notify(event: u32, h: u64, object: i32, child: i32) = "NotifyWinEvent";
+}
+pub fn register() needs { kova.win.W, Proc, std.Unsafe } {
+    kova.win.register("KovaGallery", Proc.proc(), 32512, 3)
+    kova.win.register("KovaShelf", Proc.proc(), 32512, 0xB)
+}
+
+/// Decoded thumbnails kept in memory; a full 4K display shows about 100.
+priv const CACHE: u64 = 160
+priv const LEFT: i32 = 22
+priv const RIGHT: i32 = 24
+priv const TOP: i32 = 112
+priv const FOOT: i32 = 56
+priv const GAP: i32 = 12
+priv const CELL: i32 = 172
+priv const CAPTION: i32 = 50
+priv const ROW: i32 = 56
+
+// Buttons and menu entries share their numbers. 1 and 2 belong to Enter and Esc.
+priv const GRID: u32 = 4
+priv const LIST: u32 = 5
+priv const FOLDER: u32 = 6
+priv const CLEAN: u32 = 7
+priv const SEARCH: u32 = 8
+priv const FILTER: u32 = 9
+priv const SORT: u32 = 10
+priv const OPEN: u32 = 20
+priv const REVEAL: u32 = 21
+priv const IMAGE: u32 = 22
+priv const FILE: u32 = 23
+priv const PATH: u32 = 24
+priv const PIN: u32 = 25
+priv const UPLOAD: u32 = 26
+priv const LINK: u32 = 27
+priv const OFFLINE: u32 = 28
+priv const RENAME: u32 = 29
+priv const DELETE: u32 = 30
+priv const FORGET: u32 = 31
+priv const MORE: u32 = 32
+priv const YES: u32 = 33
+priv const NO: u32 = 34
+priv const NAME: u32 = 35
+
+/// The quick actions on a picture, left to right.
+priv const QUICK: [(u32, u32); 4] = [(20, 0xE8A7), (22, 0xE8C8), (25, 0xE718), (30, 0xE74D)]
+
+pub fn show(main: u64, parent: u64, style: u64, ctx: kova.capture.Ctx, place: kova.settings.Place, area: kova.geom.Rect) -> u64
+    needs { kova.win.W, kova.win.Com, kova.ui.Ctl, Threads, std.Unsafe } {
+    let raw = std.hot.box_new<View>(View { main, parent, hwnd: 0, shelf: 0, style, ctx: ctx.clone(), items: [], shown: [], list: place.list, sort: if place.sort == 0 || place.sort > 4 { 1 } else { place.sort }, query: "", status: "", thumbs: [] })
+    let hwnd = kova.win.W.create_window(0x00010000, kova.win.wide("KovaGallery"), kova.win.wide(""), 0x46000000, area.x, area.y, area.w, area.h, parent, 0, kova.win.W.get_module(0), raw)
+    if hwnd == 0 { std.hot.box_drop<View>(raw); return 0 }
+    let v = std.hot.box_take<View>(raw)
+    v.hwnd = hwnd
+    let none = kova.geom.Rect.new(0, 0, 0, 0)
+    for (kind, n, icon, name, on) in [
+        (kova.ui.EDIT, SEARCH, 0u32, "", true), (kova.ui.SELECT, FILTER, 0, v.choice(FILTER), false), (kova.ui.SELECT, SORT, 0, v.choice(SORT), false),
+        (kova.ui.HALF, GRID, 0xF0E2, kova.t("Raster", "Grid"), !v.list), (kova.ui.HALF, LIST, 0xEA37, kova.t("Liste", "List"), v.list),
+        (kova.ui.ICON, FOLDER, 0xE838, kova.t("Speicherordner öffnen", "Open the folder"), false), (kova.ui.ICON, CLEAN, 0xE75C, kova.t("Fehlende Einträge entfernen", "Remove missing entries"), false),
+    ] { let _ = kova.ui.add(hwnd, style, kind, n, icon, name, on, none) }
+    v.shelf = kova.win.W.create_window(0, kova.win.wide("KovaShelf"), kova.win.wide(""), 0x56210000, 0, 0, 0, 0, hwnd, v.round, kova.win.W.get_module(0), raw)
+    kova.theme.scrollbars(v.shelf, kova.ui.get(style).look)
+    let _ = kova.ui.add(hwnd, style, kova.ui.EDIT, NAME, 0, "", false, none)
+    for (n, name) in [
+        (OPEN, kova.t("Öffnen", "Open")), (IMAGE, kova.t("Kopieren", "Copy")), (FILE, kova.t("Datei kopieren", "Copy file")), (PIN, kova.t("Anheften", "Pin")), (UPLOAD, kova.t("Hochladen", "Upload")), (LINK, kova.t("Link kopieren", "Copy link")),
+        (MORE, kova.t("Mehr", "More")), (DELETE, kova.t("Löschen", "Delete")), (FORGET, kova.t("Entfernen", "Remove")), (YES, "OK"), (NO, kova.t("Abbrechen", "Cancel")),
+    ] { let _ = kova.ui.add(hwnd, style, kova.ui.BUTTON, n, 0, name, false, none) }
+    v.arrange()
+    v.reload()
+    std.hot.box_put<View>(raw, move v)
+    let _ = kova.win.W.show(hwnd, 8)
+    hwnd
+}
+
+/// Serves the page and the scrolling shelf in it; both share one state.
+@c_fn("kova_gallery_proc")
+pub fn proc(h: u64, m: u32, wp: u64, lp: i64) -> i64 {
+    provide { std.sys.Host, kova.win.W, kova.ui.Ctl, kova.shell.Sh, Proc, Threads } { provide { std.Unsafe, kova.win.Com } {
+        match m {
+            kova.win.WM_DRAWITEM => { kova.ui.draw(kova.ui.item(lp)); return 1 },
+            kova.win.WM_CTLCOLOREDIT => return kova.ui.edit_colors(wp, lp.to_u64()),
+            kova.win.WM_ERASEBKGND => return 1,
+            kova.win.WM_GETDLGCODE => return 0x81,
+            _ => {},
+        }
+        let raw = kova.win.state_of(h, m, lp)
+        if raw == 0 { return kova.win.W.def_proc(h, m, wp, lp) }
+        if m == kova.win.WM_NCDESTROY {
+            let _ = kova.win.W.set_long(h, -21, 0)
+            // The shelf goes first.
+            let shelf = std.hot.try_with_box<View, bool>(raw) { v => v.hwnd != h } ?? true
+            if shelf { return 0 }
+            let v = std.hot.box_into_inner<View>(raw)
+            for (_, bmp) in v.thumbs { if bmp != 0 { let _ = kova.win.W.delete_object(bmp) } }
+            return 0
+        }
+        let .Some(v) = std.hot.try_box_take<View>(raw) else { return kova.win.while_busy(h, m, wp, lp) }
+        let reply = if h == v.shelf { v.shelf_message(m, wp, lp) } else { v.handle(m, wp, lp) }
+        let page = v.hwnd
+        std.hot.box_put<View>(raw, move v)
+        match reply {
+            .Value { v } => v,
+            .Modal { id } => { popup(page, raw, id.to_u32(), lp); 1 },
+            _ => kova.win.W.def_proc(h, m, wp, lp),
+        }
+    } }
+}
+
+/// Menus, run while the state is free. `n` is the drop-down, MORE, or 0 for the pointer's position.
+priv fn popup(h: u64, raw: u64, n: u32, lp: i64) needs { kova.win.W, std.Unsafe } {
+    if n == FILTER || n == SORT {
+        let e = kova.win.Edges { l: 0, t: 0, r: 0, b: 0 }
+        let _ = kova.win.W.window_rect(kova.ui.child(h, kova.ui.id(kova.ui.SELECT, n)), mut e)
+        let now = std.hot.try_with_box<View, u32>(raw) { v => if n == FILTER { v.filter } else { v.sort } } ?? 1
+        let pick = kova.tray.menu(h, options(n), .Some(kova.geom.Point { x: e.l, y: e.b + 2 }), now)
+        if pick != 0 { let _ = kova.win.W.post(h, CHOSEN, n.to_u64(), pick.to_i64()) }
+        return
+    }
+    let items = std.hot.try_with_box<View, Vec<(u32, str)>>(raw) { v => v.choices() } ?? return
+    if items.is_empty() { return }
+    let at = if n == 0 && lp != -1 { kova.geom.Point { x: kova.win.lo_i16(lp), y: kova.win.hi_i16(lp) } } else {
+        let e = kova.win.Edges { l: 0, t: 0, r: 0, b: 0 }
+        let _ = kova.win.W.window_rect(kova.ui.child(h, MORE), mut e)
+        kova.geom.Point { x: e.l, y: e.t }
+    }
+    let pick = kova.tray.menu(h, items, .Some(at), 0)
+    if pick != 0 { let _ = kova.win.W.post(h, kova.win.WM_COMMAND, pick.to_u64(), h.to_i64()) }
+}
+priv const CHOSEN: u32 = 0x0453
+
+priv fn options(n: u32) -> Vec<(u32, str)> needs { kova.win.W } {
+    if n == FILTER { return [(1u32, kova.t("Alle", "All")), (2, "Screenshots"), (3, "GIF"), (4, "Videos")] }
+    [(1u32, kova.t("Neueste zuerst", "Newest first")), (2, kova.t("Älteste zuerst", "Oldest first")), (3, "Name"), (4, kova.t("Größte zuerst", "Largest first"))]
+}
+priv fn View.choice(v: View, n: u32) -> str needs { kova.win.W } {
+    let now = if n == FILTER { v.filter } else { v.sort }
+    for (id, name) in options(n) { if id == now { return "${if n == FILTER { "Filter" } else { kova.t("Sortierung", "Order") }}: $name" } }
+    ""
+}
+
+// What can be done
+
+priv fn View.picked(v: View) -> Vec<u64> { [i for i in v.shown if v.items[i].picked] }
+priv fn View.at(v: View, pos: i64) -> Option<u64> { if pos < 0 || pos.to_u64() >= v.shown.len() { .None } else { .Some(v.shown[pos.to_u64()]) } }
+
+/// Everything that can be done with the selected captures.
+priv fn View.choices(v: View) -> Vec<(u32, str)> needs { kova.win.W } {
+    let picked = v.picked()
+    if picked.is_empty() { return [] }
+    let i = v.items[picked[0]]
+    let one = picked.len() == 1
+    let (here, image, sendable) = (false, false, false)
+    for k in picked {
+        let x = v.items[k]
+        if x.here == 2 { continue }
+        here = true
+        if x.e.kind is .Image { image = true }
+        if !(x.e.kind is .Video) && !(x.e.sent is .Running | .Done) { sendable = true }
+    }
+    let out: Vec<(u32, str)> = []
+    if here {
+        if one { out.push((OPEN, kova.t("Öffnen\tEnter", "Open\tEnter"))); out.push((REVEAL, kova.t("Im Explorer anzeigen", "Show in Explorer"))); out.push((0, "")) }
+        if one && image { out.push((IMAGE, kova.t("Bild kopieren\tStrg+C", "Copy image\tCtrl+C"))) }
+        out.push((FILE, if one { kova.t("Datei kopieren", "Copy file") } else { kova.t("Dateien kopieren\tStrg+C", "Copy files\tCtrl+C") }))
+        out.push((PATH, kova.t("Dateipfad kopieren", "Copy file path")))
+        if image { out.push((PIN, kova.t("Anheften", "Pin to screen"))) }
+        if sendable { out.push((UPLOAD, kova.t("Hochladen", "Upload"))) }
+    }
+    if one && i.e.sent is .Done {
+        if !out.is_empty() { out.push((0, "")) }
+        out.push((LINK, kova.t("Link kopieren", "Copy link")))
+        if !i.e.delete.is_empty() { out.push((OFFLINE, kova.t("Online-Kopie löschen", "Delete the online copy"))) }
+    }
+    if !out.is_empty() { out.push((0, "")) }
+    if here {
+        if one { out.push((RENAME, kova.t("Umbenennen\tF2", "Rename\tF2"))) }
+        out.push((DELETE, kova.t("In Papierkorb verschieben\tEntf", "Move to Recycle Bin\tDel")))
+    } else { out.push((FORGET, kova.t("Aus dem Verlauf entfernen\tEntf", "Remove from the history\tDel"))) }
+    out
+}
+
+/// The buttons in the bottom bar; the rest is in the More menu.
+priv fn View.buttons(v: View) -> Vec<u32> needs { kova.win.W } {
+    if v.ask is .Some(_) { return [YES, NO] }
+    let can = v.choices()
+    let out: Vec<u32> = []
+    for n in [OPEN, IMAGE, FILE, PIN, UPLOAD, LINK] {
+        if n == FILE && out.contains(IMAGE) { continue }
+        for (id, _) in can { if id == n { out.push(n) } }
+    }
+    if !can.is_empty() { out.push(MORE) }
+    for (id, _) in can { if id == DELETE || id == FORGET { out.push(id) } }
+    out
+}
+
+priv fn View.task(v: View, act: Act, on: [u64]) -> Task {
+    let list: Vec<Target> = []
+    for i in on { let e = v.items[i].e; list.push(Target { id: e.id, path: e.path.clone(), link: e.delete.clone(), uploaded: e.sent is .Done, video: e.kind is .Video }) }
+    Task { act, ctx: v.ctx.clone(), view: v.hwnd, shelf: v.shelf, round: v.round, on: list, name: "", w: 0, h: 0 }
+}
+priv fn View.reload(mut v: View) needs { kova.win.W, Threads } {
+    if v.reading { v.stale = true; return }
+    v.reading = start(v.task(.List, []))
+}
+priv fn View.say(mut v: View, text: str, problem: bool) needs { kova.win.W } {
+    v.status = text.clone()
+    v.problem = problem
+    let _ = kova.win.W.invalidate_all(v.hwnd, 0, 0)
+}
+
+// Layout
+
+priv fn View.arrange(mut v: View) needs { kova.win.W, std.Unsafe } {
+    let f = kova.ui.get(v.style).fonts
+    let area = kova.win.client(v.hwnd)
+    let (left, right, y, hh) = (f.px(LEFT), area.w - f.px(RIGHT), f.px(66), f.px(33))
+    let x = right
+    for (kind, n) in [(kova.ui.ICON, CLEAN), (kova.ui.ICON, FOLDER), (kova.ui.HALF, LIST), (kova.ui.HALF, GRID)] {
+        x -= hh
+        kova.ui.place(kova.ui.child(v.hwnd, kova.ui.id(kind, n)), kova.geom.Rect.new(x, f.px(24), hh, hh))
+        x -= f.px(2)
+    }
+    x = right
+    for (n, w) in [(SORT, 158i32), (FILTER, 124)] {
+        x -= f.px(w)
+        kova.ui.place(kova.ui.child(v.hwnd, kova.ui.id(kova.ui.SELECT, n)), kova.geom.Rect.new(x, y, f.px(w), hh))
+        x -= f.px(8)
+    }
+    kova.ui.place(kova.ui.child(v.hwnd, kova.ui.id(kova.ui.EDIT, SEARCH)), kova.geom.Rect.new(left + f.px(34), y + f.px(7), kova.geom.max(x - left - f.px(44), 10), f.px(20)))
+    let shown = v.buttons()
+    let foot = if shown.is_empty() { 0 } else { f.px(FOOT) }
+    kova.ui.place(v.shelf, kova.geom.Rect.new(0, f.px(TOP), area.w, kova.geom.max(area.h - f.px(TOP) - foot, 0)))
+    let dc = kova.win.W.get_dc(v.hwnd)
+    let at = left
+    let end = right
+    let by = area.h - f.px(FOOT) + f.px(12)
+    for n in [OPEN, IMAGE, FILE, PIN, UPLOAD, LINK, MORE, DELETE, FORGET, NO, YES] {
+        let b = kova.ui.child(v.hwnd, n)
+        if !shown.contains(n) { let _ = kova.win.W.show(b, 0); continue }
+        let (tw, _) = kova.win.measure(dc, kova.win.text_of(b), f.body, 0)
+        let w = tw + f.px(24)
+        let last = n == DELETE || n == FORGET || n == YES || n == NO
+        if last { end -= w }
+        kova.ui.place(b, kova.geom.Rect.new(if last { end } else { at }, by, w, hh))
+        let _ = kova.win.W.show(b, 8)
+        if last { end -= f.px(8) } else { at += w + f.px(8) }
+    }
+    let _ = kova.win.W.release_dc(v.hwnd, dc)
+    let name = kova.ui.child(v.hwnd, kova.ui.id(kova.ui.EDIT, NAME))
+    let renaming = v.ask is .Some(.Rename)
+    if renaming { kova.ui.place(name, kova.geom.Rect.new(left + f.px(12), by + f.px(7), kova.geom.max(end - left - f.px(28), 10), f.px(20))) }
+    let _ = kova.win.W.show(name, if renaming { 8 } else { 0 })
+    v.measure()
+    let _ = kova.win.W.invalidate_all(v.hwnd, 0, 0)
+}
+
+/// Sizes of the cells and of the whole shelf.
+priv fn View.measure(mut v: View) needs { kova.win.W, std.Unsafe } {
+    let f = kova.ui.get(v.style).fonts
+    let area = kova.win.client(v.shelf)
+    let room = kova.geom.max(area.w - f.px(LEFT) - f.px(RIGHT), 1)
+    if v.list { v.cols = 1; v.cell_w = room; v.cell_h = f.px(ROW) } else {
+        v.cols = kova.geom.max((room + f.px(GAP)) / f.px(CELL + GAP), 1)
+        v.cell_w = (room - (v.cols - 1) * f.px(GAP)) / v.cols
+        v.cell_h = v.cell_w * 9 / 16 + f.px(CAPTION) + f.px(GAP)
+    }
+    v.tall = (v.shown.len().to_i32() + v.cols - 1) / v.cols * v.cell_h + f.px(12)
+    v.scroll = kova.geom.clamp(v.scroll, 0, kova.geom.max(v.tall - area.h, 0))
+    kova.win.scroll_range(v.shelf, v.tall, area.h, v.scroll)
+    if kova.win.client(v.shelf).w != area.w { v.measure(); return }
+    v.moved()
+}
+/// The rows in view changed: loads that are no longer needed stop.
+priv fn View.moved(mut v: View) needs { kova.win.W } {
+    v.round += 1
+    let _ = kova.win.W.set_long(v.shelf, -12, v.round)
+    v.hover = -1
+    let _ = kova.win.W.invalidate_all(v.shelf, 0, 0)
+    let _ = kova.win.W.post(v.hwnd, kova.msg.THUMBS_DONE, 1, 0)
+}
+priv fn View.scroll_to(mut v: View, y: i32) needs { kova.win.W } {
+    let page = kova.win.client(v.shelf).h
+    let to = kova.geom.clamp(y, 0, kova.geom.max(v.tall - page, 0))
+    if to == v.scroll { return }
+    v.scroll = to
+    kova.win.scroll_range(v.shelf, v.tall, page, to)
+    v.moved()
+}
+/// The place of entry `pos` on the shelf, without the gap below it.
+priv fn View.cell(v: View, pos: i64, f: kova.win.Fonts) -> kova.geom.Rect {
+    let (col, row) = ((pos % v.cols.to_i64()).to_i32(), (pos / v.cols.to_i64()).to_i32())
+    kova.geom.Rect.new(f.px(LEFT) + col * (v.cell_w + f.px(GAP)), row * v.cell_h - v.scroll, v.cell_w, v.cell_h - if v.list { 0 } else { f.px(GAP) })
+}
+priv fn View.visible(v: View) -> (i64, i64) needs { kova.win.W } {
+    let first = (v.scroll / v.cell_h * v.cols).to_i64()
+    let last = ((v.scroll + kova.win.client(v.shelf).h) / v.cell_h + 1).to_i64() * v.cols.to_i64()
+    (first, std.num.min(last, v.shown.len().to_i64()))
+}
+priv fn View.hit(v: View, lp: i64) -> i64 needs { std.Unsafe } {
+    let f = kova.ui.get(v.style).fonts
+    let p = kova.geom.Point { x: kova.win.lo_i16(lp), y: kova.win.hi_i16(lp) }
+    let row = (p.y + v.scroll) / v.cell_h
+    let col = if v.list { 0 } else { (p.x - f.px(LEFT)) / (v.cell_w + f.px(GAP)) }
+    if col < 0 || col >= v.cols || row < 0 { return -1 }
+    let pos = (row * v.cols + col).to_i64()
+    if pos < v.shown.len().to_i64() && v.cell(pos, f).contains(p) { pos } else { -1 }
+}
+
+// Data
+
+/// Applies filter, search and order; the selection stays with its captures.
+priv fn View.refill(mut v: View) needs { kova.win.W, Proc, std.Unsafe } {
+    let lead = if v.at(v.lead) is .Some(i) && i < v.items.len() { v.items[i].e.id } else { 0 }
+    let words = std.text.ascii_lower_str(v.query.trim())
+    let list: Vec<u64> = []
+    for i in 0..v.items.len() {
+        let e = v.items[i].e
+        let fits = match v.filter { 2 => e.kind is .Image, 3 => e.kind is .Gif, 4 => e.kind is .Video, _ => true }
+        if fits && (words.is_empty() || std.text.ascii_lower_str(e.name).contains(words)) { list.push(i) } else { v.items[i].picked = false }
+    }
+    // The database already returns the newest first.
+    match v.sort {
+        2 => { let back: Vec<u64> = []; for k in 0..list.len() { back.push(list[list.len() - 1 - k]) }; list = move back },
+        3 => { let keys: Vec<(str, u64)> = [(std.text.ascii_lower_str(v.items[i].e.name), i) for i in list]; std.slice.sort_by_key(mut keys) { k => k.0.clone() }; list = [k.1 for k in keys] },
+        4 => { let keys: Vec<(u64, u64)> = [(std.u64.MAX - v.items[i].e.size, i) for i in list]; std.slice.sort_by_key(mut keys) { k => k.0 }; list = [k.1 for k in keys] },
+        _ => {},
+    }
+    v.shown = move list
+    v.lead = -1
+    for k in 0..v.shown.len() { if v.items[v.shown[k]].e.id == lead { v.lead = k.to_i64() } }
+    v.anchor = v.lead
+    v.arrange()
+}
+
+priv fn View.fetch(mut v: View) needs { kova.win.W, Threads, std.Unsafe } {
+    if v.loading { return }
+    let f = kova.ui.get(v.style).fonts
+    let (first, last) = v.visible()
+    let need: Vec<u64> = []
+    for pos in first..last { let i = v.shown[pos.to_u64()]; if v.items[i].here != 2 && v.thumb(v.items[i].e.id) is .None { need.push(i) } }
+    if need.is_empty() { return }
+    let t = v.task(.Thumbs, need)
+    t.w = if v.list { f.px(64) } else { v.cell_w - 2 }
+    t.h = if v.list { f.px(40) } else { v.cell_w * 9 / 16 - 1 }
+    v.loading = start(move t)
+}
+priv fn View.thumb(v: View, id: i64) -> Option<u64> { for (at, bmp) in v.thumbs { if at == id { return .Some(bmp) } }; .None }
+priv fn View.forget_thumbs(mut v: View) needs { kova.win.W } {
+    for (_, bmp) in v.thumbs { if bmp != 0 { let _ = kova.win.W.delete_object(bmp) } }
+    v.thumbs.clear()
+}
+
+// Selection
+
+priv fn View.select(mut v: View, pos: i64, keep: bool, range: bool) needs { kova.win.W, Proc, std.Unsafe } {
+    let had = v.buttons()
+    if !v.status.is_empty() { v.say("", false) }
+    if !keep { for i in 0..v.items.len() { v.items[i].picked = false } }
+    if v.at(pos) is .Some(i) {
+        if range && v.anchor >= 0 {
+            for k in std.num.min(v.anchor, pos)..std.num.max(v.anchor, pos) + 1 { if v.at(k) is .Some(j) { v.items[j].picked = true } }
+        } else { v.items[i].picked = !(keep && v.items[i].picked); v.anchor = pos }
+        v.lead = pos
+        let x = v.items[i]
+        let _ = kova.win.W.set_text(v.shelf, kova.win.wide("${x.e.name}, ${x.detail()}"))
+        // Screen readers read the window name again.
+        Proc.notify(0x800C, v.shelf, -4, 0)
+        let f = kova.ui.get(v.style).fonts
+        let r = v.cell(pos, f)
+        let page = kova.win.client(v.shelf).h
+        if r.y < 0 { v.scroll_to(v.scroll + r.y) } else if r.bottom() > page { v.scroll_to(v.scroll + r.bottom() - page + f.px(8)) }
+    }
+    v.ask = .None
+    v.status = ""
+    if v.buttons() != had { v.arrange() } else { let _ = kova.win.W.invalidate_all(v.shelf, 0, 0); let _ = kova.win.W.invalidate_all(v.hwnd, 0, 0) }
+}
+
+priv fn View.key(mut v: View, vk: u32) -> bool needs { kova.win.W, kova.win.Com, kova.shell.Sh, Proc, Threads, std.Unsafe } {
+    let n = v.shown.len().to_i64()
+    let (cols, page) = (v.cols.to_i64(), (kova.win.client(v.shelf).h / v.cell_h).to_i64() * v.cols.to_i64())
+    let to = match vk {
+        0x25 => v.lead - 1, 0x27 => v.lead + 1, 0x26 => v.lead - cols, 0x28 => v.lead + cols,
+        0x21 => v.lead - std.num.max(page, cols), 0x22 => v.lead + std.num.max(page, cols), 0x24 => 0, 0x23 => n - 1,
+        0x20 => { if v.lead >= 0 { v.select(v.lead, true, false) }; return true },
+        0x2E => { v.command(DELETE); return true },
+        0x71 => { v.command(RENAME); return true },
+        _ => return false,
+    }
+    if n == 0 { return true }
+    v.select(if v.lead < 0 { 0 } else { std.num.max(std.num.min(to, n - 1), 0) }, false, kova.win.W.key_state(16) < 0)
+    true
+}
+
+// Messages
+
+priv fn View.shelf_message(mut v: View, m: u32, wp: u64, lp: i64) -> kova.win.Reply needs { kova.win.W, kova.win.Com, kova.ui.Ctl, kova.shell.Sh, Proc, Threads, std.Unsafe } {
+    let f = kova.ui.get(v.style).fonts
+    let done = kova.win.Reply.Value { v: 0 }
+    match m {
+        kova.win.WM_PAINT => v.paint_shelf(),
+        kova.win.WM_VSCROLL => v.scroll_to(kova.win.scrolled(v.shelf, wp, f.px(48))),
+        kova.win.WM_MOUSEWHEEL => v.scroll_to(v.scroll - kova.win.hi_i16(wp.to_i64()) * f.px(120) / 120),
+        kova.win.WM_MOUSEMOVE => {
+            let (pos, quick) = (v.hit(lp), v.quick_at(lp))
+            if pos != v.hover || quick != v.quick {
+                if v.hover < 0 { let _ = kova.ui.Ctl.track_leave(kova.ui.TrackMouse { size: 24, flags: 2, hwnd: v.shelf, hover: 0 }) }
+                for old in [v.hover, pos] { if old >= 0 { let _ = kova.win.W.invalidate(v.shelf, kova.win.edges(v.cell(old, f)), 0) } }
+                v.hover = pos
+                v.quick = quick
+            }
+        },
+        kova.win.WM_MOUSELEAVE => { if v.hover >= 0 { let _ = kova.win.W.invalidate(v.shelf, kova.win.edges(v.cell(v.hover, f)), 0) }; v.hover = -1; v.quick = -1 },
+        kova.win.WM_LBUTTONDOWN => {
+            let _ = kova.win.W.set_focus(v.shelf)
+            let (pos, quick) = (v.hit(lp), v.quick_at(lp))
+            if quick >= 0 { v.select(pos, false, false); v.command(QUICK[quick.to_u64()].0); return done }
+            v.select(pos, kova.win.W.key_state(17) < 0, kova.win.W.key_state(16) < 0)
+        },
+        kova.win.WM_LBUTTONDBLCLK => { if v.hit(lp) >= 0 && v.quick_at(lp) < 0 { v.command(OPEN) } },
+        kova.win.WM_RBUTTONDOWN => {
+            let _ = kova.win.W.set_focus(v.shelf)
+            let pos = v.hit(lp)
+            if v.at(pos) is .Some(i) && v.items[i].picked { return done }
+            v.select(pos, false, false)
+        },
+        kova.win.WM_CONTEXTMENU => return .Modal { id: 0 },
+        kova.win.WM_KEYDOWN => { if !v.key(wp.to_u32()) { return .Default } },
+        kova.win.WM_SETFOCUS | kova.win.WM_KILLFOCUS => { if m == kova.win.WM_SETFOCUS && v.lead < 0 && !v.shown.is_empty() { v.lead = 0; v.anchor = 0 }; let _ = kova.win.W.invalidate_all(v.shelf, 0, 0) },
+        _ => return .Default,
+    }
+    done
+}
+
+priv fn View.handle(mut v: View, m: u32, wp: u64, lp: i64) -> kova.win.Reply needs { kova.win.W, kova.win.Com, kova.ui.Ctl, kova.shell.Sh, Proc, Threads, std.Unsafe } {
+    match m {
+        kova.win.WM_PAINT => v.paint(),
+        kova.win.WM_SIZE => { if v.shelf != 0 { v.arrange() } },
+        kova.win.WM_SETFOCUS => { let _ = kova.win.W.set_focus(v.shelf) },
+        kova.win.WM_MOUSEWHEEL => return v.shelf_message(m, wp, lp),
+        kova.msg.RESTYLED => {
+            let s = kova.ui.get(v.style)
+            kova.theme.scrollbars(v.shelf, s.look)
+            if wp == 1 {
+                for n in [SEARCH, NAME] { let _ = kova.win.W.send(kova.ui.child(v.hwnd, kova.ui.id(kova.ui.EDIT, n)), 0x30, s.fonts.body, 0) }
+                v.forget_thumbs()
+            }
+            v.arrange()
+        },
+        kova.ui.TIP => {
+            let over = kova.ui.child(v.hwnd, wp.to_u32())
+            kova.tip.show(v.style, over, if wp >> 12 == kova.ui.ICON.to_u64() || wp >> 12 == kova.ui.HALF.to_u64() { kova.win.text_of(over) } else { "" })
+        },
+        kova.win.WM_ACCEL => {
+            if wp == 0x43 { v.command(if v.picked().len() == 1 && v.items[v.picked()[0]].e.kind is .Image { IMAGE } else { FILE }) }
+            if wp == 0x41 { for i in v.shown { v.items[i].picked = true }; v.arrange() }
+            if wp == 0x46 { let _ = kova.win.W.set_focus(kova.ui.child(v.hwnd, kova.ui.id(kova.ui.EDIT, SEARCH))) }
+        },
+        CHOSEN => {
+            if wp.to_u32() == FILTER { v.filter = lp.to_u32() } else { v.sort = lp.to_u32(); v.keep_view() }
+            let _ = kova.win.W.set_text(kova.ui.child(v.hwnd, kova.ui.id(kova.ui.SELECT, wp.to_u32())), kova.win.wide(v.choice(wp.to_u32())))
+            v.scroll = 0
+            v.refill()
+        },
+        kova.win.WM_COMMAND => {
+            let (id, code) = ((wp & 0xffff).to_u32(), (wp >> 16).to_u32() & 0xffff)
+            if lp == 0 {
+                // Enter and Esc
+                if id == 1 { v.command(if v.ask is .Some(_) && kova.win.W.get_focus() != kova.ui.child(v.hwnd, NO) { YES } else if v.ask is .Some(_) { NO } else { OPEN }); return .Value { v: 1 } }
+                if id == 2 && v.ask is .Some(_) { v.command(NO); return .Value { v: 1 } }
+                return .Value { v: 0 }
+            }
+            let n = id & 0xfff
+            if id >> 12 == kova.ui.EDIT {
+                if code == 0x0300 && n == SEARCH { v.query = kova.win.text_of(lp.to_u64()); v.scroll = 0; v.status = ""; v.refill() }
+                if code == 0x0100 || code == 0x0200 { let _ = kova.win.W.invalidate_all(v.hwnd, 0, 0) }
+            } else if code == 0 {
+                if n == MORE || n == FILTER || n == SORT { return .Modal { id: n.to_u64() } }
+                v.command(n)
+            }
+        },
+        kova.msg.LISTED => {
+            let fresh = std.hot.box_into_inner<Vec<Item>>(lp.to_u64())
+            // What is known about the files and the selection carries over.
+            let old = std.mem.replace(mut v.items, [])
+            let k: u64 = 0
+            for i in 0..fresh.len() {
+                // Both lists are in the same order, so one pass finds the matches.
+                let j = k
+                while j < old.len() && old[j].e.id != fresh[i].e.id && old[j].e.created >= fresh[i].e.created { j += 1 }
+                if j < old.len() && old[j].e.id == fresh[i].e.id {
+                    fresh[i].ms = old[j].ms
+                    fresh[i].picked = old[j].picked
+                    k = j + 1
+                }
+            }
+            let lead = if v.at(v.lead) is .Some(i) && i < old.len() { old[i].e.id } else { 0 }
+            v.items = move fresh
+            v.shown = []
+            v.lead = -1
+            v.reading = false
+            v.loaded = true
+            v.refill()
+            for p in 0..v.shown.len() { if v.items[v.shown[p]].e.id == lead { v.lead = p.to_i64(); v.anchor = v.lead } }
+            if v.stale { v.stale = false; v.reload() }
+        },
+        kova.msg.CHANGED => v.reload(),
+        kova.msg.OUTCOME => {
+            let o = std.hot.box_into_inner<Outcome>(lp.to_u64())
+            v.say(o.text, o.problem)
+            if o.reload {
+                // The files of the selection may be gone now, so their pictures are checked again.
+                let ids = [v.items[i].e.id for i in v.picked()]
+                for (id, bmp) in v.thumbs { if ids.contains(id) && bmp != 0 { let _ = kova.win.W.delete_object(bmp) } }
+                v.thumbs = [t for t in v.thumbs if !ids.contains(t.0)]
+                v.reload()
+            }
+        },
+        kova.msg.THUMB => {
+            let t = std.hot.box_into_inner<Thumb>(lp.to_u64())
+            if v.thumbs.len() >= CACHE { let old = v.thumbs.remove(0) ?? (0i64, 0u64); if old.1 != 0 { let _ = kova.win.W.delete_object(old.1) } }
+            v.thumbs.push((t.id, t.bmp))
+            let f = kova.ui.get(v.style).fonts
+            let (first, last) = v.visible()
+            let seen = false
+            for pos in first..last {
+                let i = v.shown[pos.to_u64()]
+                if v.items[i].e.id != t.id { continue }
+                v.items[i].here = if t.here { 1 } else { 2 }
+                v.items[i].ms = t.ms
+                seen = true
+                let _ = kova.win.W.invalidate(v.shelf, kova.win.edges(v.cell(pos, f)), 0)
+            }
+            if !seen { v.thumbs.pop() ?? (0i64, 0u64); if t.bmp != 0 { let _ = kova.win.W.delete_object(t.bmp) } }
+        },
+        // `wParam` 1: the view moved; otherwise a loader ended.
+        kova.msg.THUMBS_DONE => { if wp == 0 { v.loading = false }; v.fetch() },
+        _ => return .Default,
+    }
+    .Value { v: 0 }
+}
+
+priv fn View.keep_view(v: View) needs { kova.win.W } { let _ = kova.win.W.post(v.parent, kova.msg.VIEW, if v.list { 1 } else { 0 }, v.sort.to_i64()) }
+
+priv fn View.command(mut v: View, n: u32) needs { kova.win.W, kova.win.Com, kova.shell.Sh, Threads, std.Unsafe } {
+    match n {
+        GRID | LIST => {
+            if v.list == (n == LIST) { return }
+            v.list = n == LIST
+            for (id, on) in [(GRID, !v.list), (LIST, v.list)] { kova.ui.set_on(kova.ui.child(v.hwnd, kova.ui.id(kova.ui.HALF, id)), on) }
+            v.forget_thumbs()
+            v.scroll = 0
+            v.keep_view()
+            v.arrange()
+            return
+        },
+        FOLDER => { let _ = kova.win.W.post(v.main, kova.msg.ACTION, 10, 0); return },
+        CLEAN => { let _ = start(v.task(.CleanUp, [])); return },
+        NO => { v.ask = .None; v.arrange(); let _ = kova.win.W.set_focus(v.shelf); return },
+        YES => {
+            let act = v.ask ?? return
+            let t = v.task(act, v.picked())
+            if t.on.is_empty() { return }
+            if act is .Rename {
+                let old = kova.history.file_name(t.on[0].path)
+                let dot = std.text.rfind(old, ".") ?? old.len()
+                let typed = kova.win.text_of(kova.ui.child(v.hwnd, kova.ui.id(kova.ui.EDIT, NAME)))
+                t.name = "${kova.names.sanitize(typed)}${old[dot..old.len()]}"
+                if typed.trim().is_empty() || t.name == old { v.command(NO); return }
+            }
+            v.ask = .None
+            if act is .DeleteOnline { v.say(kova.t("Online-Kopie wird gelöscht …", "Deleting the online copy …"), false) }
+            let _ = start(move t)
+            v.arrange()
+            let _ = kova.win.W.set_focus(v.shelf)
+            return
+        },
+        _ => {},
+    }
+    let all = v.picked()
+    if all.is_empty() { return }
+    let here = [i for i in all if v.items[i].here != 2]
+    if n == DELETE && here.is_empty() || n == FORGET {
+        let linked = false
+        for i in all { if v.items[i].e.sent is .Done { linked = true } }
+        if linked { v.confirm(.Forget) } else { let _ = start(v.task(.Forget, all)) }
+        return
+    }
+    let i = v.items[all[0]]
+    if here.is_empty() && n != LINK && n != OFFLINE { v.say(kova.t("Diese Datei gibt es nicht mehr.", "This file no longer exists."), true); return }
+    match n {
+        OPEN => { if !kova.shell.open(v.items[here[0]].e.path) { v.say(kova.t("Kein Programm kann diese Datei öffnen.", "No program can open this file."), true) } },
+        REVEAL => { if !kova.shell.reveal(v.items[here[0]].e.path) { v.say(kova.t("Der Ordner konnte nicht geöffnet werden.", "The folder could not be opened."), true) } },
+        IMAGE => { if v.items[here[0]].e.kind is .Image { let _ = start(v.task(.CopyImage, here[0..1])) } else { let _ = start(v.task(.CopyFile, here)) } },
+        FILE => { let _ = start(v.task(.CopyFile, here)) },
+        PATH => { let text = std.text.join([v.items[k].e.path.clone() for k in here], "\r\n"); v.put_text(text, kova.t("Dateipfad kopiert.", "File path copied.")) },
+        PIN => { let _ = start(v.task(.Pin, [k for k in here if v.items[k].e.kind is .Image])) },
+        UPLOAD => {
+            for k in here {
+                let e = v.items[k].e
+                if e.kind is .Video || e.sent is .Running | .Done { continue }
+                let raw = std.hot.box_new<(i64, str)>((e.id, e.path.clone()))
+                let _ = kova.win.W.post(v.main, kova.msg.UPLOAD, 0, raw.to_i64())
+            }
+        },
+        LINK => { let text = if i.e.direct.is_empty() { i.e.page.clone() } else { i.e.direct.clone() }; v.put_text(text, kova.t("Link kopiert.", "Link copied.")) },
+        OFFLINE => v.confirm(.DeleteOnline),
+        DELETE => { let _ = start(v.task(.Delete, here)) },
+        RENAME => {
+            if all.len() != 1 { return }
+            let name = kova.history.file_name(i.e.path)
+            let field = kova.ui.child(v.hwnd, kova.ui.id(kova.ui.EDIT, NAME))
+            let _ = kova.win.W.set_text(field, kova.win.wide(name[0..std.text.rfind(name, ".") ?? name.len()]))
+            v.confirm(.Rename)
+            let _ = kova.win.W.set_focus(field)
+            let _ = kova.win.W.send(field, 0xB1, 0, -1)
+        },
+        _ => {},
+    }
+}
+
+priv fn View.put_text(mut v: View, text: str, done: str) needs { kova.win.W } {
+    try { kova.clipboard.set_text(v.main, text)?; v.say(done, false) } catch { kova.Fault { text } => v.say(text, true) }
+}
+
+priv fn View.confirm(mut v: View, act: Act) needs { kova.win.W, std.Unsafe } {
+    v.ask = .Some(act)
+    let _ = kova.win.W.set_text(kova.ui.child(v.hwnd, YES), kova.win.wide(match act { .Forget => kova.t("Entfernen", "Remove"), .Rename => kova.t("Umbenennen", "Rename"), _ => kova.t("Löschen", "Delete") }))
+    v.arrange()
+    let _ = kova.win.W.set_focus(kova.ui.child(v.hwnd, NO))
+}
+
+// Painting
+
+pub fn Item.kind_name(i: Item) -> str { let n = i.e.name; std.text.ascii_upper_str(n[(std.text.rfind(n, ".") ?? (n.len() - 1)) + 1..n.len()].clone()) }
+priv fn Item.dims(i: Item) -> str { if i.e.w > 0 { "${i.e.w} × ${i.e.h}" } else { "" } }
+pub fn Item.detail(i: Item) -> str needs { kova.win.W } { "${kova.win.local_text(i.e.created)}, ${i.kind_name()}, ${i.dims()}, ${kova.size_text(i.e.size)}" }
+priv fn Item.badge(i: Item) -> str needs { kova.win.W } {
+    match i.e.sent { .Running => kova.t("Wird hochgeladen", "Uploading"), .Done => kova.t("Hochgeladen", "Uploaded"), .Failed => kova.t("Upload fehlgeschlagen", "Upload failed"), .No => "" }
+}
+
+/// Where the quick actions of a picture are, or nothing in the list and for missing files.
+priv fn View.quick_box(v: View, pos: i64, k: i32, f: kova.win.Fonts) -> kova.geom.Rect {
+    let c = v.cell(pos, f)
+    let (n, gap) = (f.px(28), f.px(4))
+    if v.list { return kova.geom.Rect.new(0, 0, 0, 0) }
+    kova.geom.Rect.new(c.right() - f.px(8) - (4 - k) * n - (3 - k) * gap, c.y + f.px(8), n, n)
+}
+priv fn View.quick_at(v: View, lp: i64) -> i32 needs { std.Unsafe } {
+    let f = kova.ui.get(v.style).fonts
+    let pos = v.hit(lp)
+    let i = v.at(pos) ?? return -1
+    if v.items[i].here == 2 { return -1 }
+    let p = kova.geom.Point { x: kova.win.lo_i16(lp), y: kova.win.hi_i16(lp) }
+    for k in 0..4i32 { if v.fits(i, k) && v.quick_box(pos, k, f).contains(p) { return k } }
+    -1
+}
+/// Only screenshots can be pinned.
+priv fn View.fits(v: View, i: u64, k: i32) -> bool { QUICK[k.to_u64()].0 != PIN || v.items[i].e.kind is .Image }
+
+priv fn View.picture(v: View, b: kova.win.Surface, i: Item, area: kova.geom.Rect, s: kova.ui.Style) needs { kova.win.W, std.Unsafe } {
+    let (c, f) = (s.look, s.fonts)
+    let bmp = v.thumb(i.e.id) ?? 0
+    if bmp == 0 {
+        kova.win.icon(b, match i.e.kind { .Image => 0xE8B9u32, .Gif => 0xF4A9, .Video => 0xE714 }, area, f, c.disabled)
+        return
+    }
+    kova.win.bitmap(b, bmp, area)
+}
+
+priv fn View.paint_shelf(v: View) needs { kova.win.W, std.Unsafe } {
+    let s = kova.ui.get(v.style)
+    let (c, f) = (s.look, s.fonts)
+    let (first, last) = v.visible()
+    let focus = kova.win.W.get_focus() == v.shelf
+    kova.win.paint_on(v.shelf) { b, area =>
+        kova.win.fill(b.dc, area, c.canvas)
+        for pos in first..last {
+            let i = v.items[v.shown[pos.to_u64()]]
+            let r = v.cell(pos, f)
+            let (hot, gone) = (pos == v.hover, i.here == 2)
+            let ink = if gone { c.disabled } else { c.text }
+            let state = if gone { kova.t("Datei fehlt", "File missing") } else { i.badge() }
+            let tone = if gone { c.disabled } else if i.e.sent is .Failed { c.danger } else if i.e.sent is .Running { c.warning } else { c.success }
+            if v.list {
+                kova.win.fill(b.dc, r, if i.picked { c.selected } else if hot { kova.win.mix(c.canvas, c.hover, 160) } else { c.canvas })
+                kova.win.fill(b.dc, kova.geom.Rect.new(r.x, r.bottom() - 1, r.w, 1), c.divider)
+                let cell = kova.geom.Rect.new(r.x + f.px(8), r.y + f.px(8), f.px(64), f.px(40))
+                kova.win.fill(b.dc, cell, c.raised)
+                v.picture(b, i, cell, s)
+                // Columns from the right; narrow windows drop them one by one.
+                let x = r.right() - f.px(10)
+                for (text, w, need) in [(kova.win.local_text(i.e.created), 118i32, 0i32), (kova.size_text(i.e.size), 74, 520), (i.dims(), 96, 620), (i.kind_name(), 48, 420)] {
+                    if r.w < f.px(need) { continue }
+                    kova.win.text(b.dc, text, kova.geom.Rect.new(x - f.px(w), r.y, f.px(w), r.h), f.small, c.secondary, kova.win.RIGHT)
+                    x -= f.px(w + 10)
+                }
+                let left = cell.right() + f.px(14)
+                let half = state.is_empty()
+                kova.win.text(b.dc, i.e.name, kova.geom.Rect.new(left, if half { r.y } else { r.y + f.px(6) }, x - left, if half { r.h } else { f.px(25) }), f.body, ink, kova.win.LEFT)
+                if !half { kova.win.text(b.dc, state, kova.geom.Rect.new(left, r.y + f.px(29), x - left, f.px(18)), f.small, tone, kova.win.LEFT) }
+            } else {
+                kova.win.round(b, r, f.px(6), if i.picked { c.selected } else if hot { c.hover } else { c.button }, if i.picked { c.indicator } else { c.divider })
+                let cell = kova.geom.Rect.new(r.x + 1, r.y + 1, r.w - 2, r.w * 9 / 16 - 1)
+                kova.win.round(b, cell, f.px(5), c.side, c.side)
+                kova.win.fill(b.dc, kova.geom.Rect.new(cell.x, cell.y + f.px(5), cell.w, cell.h - f.px(5)), c.side)
+                v.picture(b, i, cell, s)
+                let tag = if i.e.kind is .Video && i.ms > 0 { kova.recorder.clock(i.ms / 1000) } else { i.kind_name() }
+                let (tw, _) = kova.win.measure(b.dc, tag, f.small, 0)
+                let chip = kova.geom.Rect.new(cell.right() - tw - f.px(18), cell.bottom() - f.px(26), tw + f.px(12), f.px(20))
+                kova.win.round(b, chip, f.px(4), 0x202225, 0x202225)
+                kova.win.text(b.dc, tag, chip, f.small, 0xF3F4F6, kova.win.CENTER)
+                if hot && !gone { for k in 0..4i32 { if v.fits(v.shown[pos.to_u64()], k) {
+                    let q = v.quick_box(pos, k, f)
+                    let on = v.quick == k
+                    kova.win.round(b, q, f.px(5), if on { c.accent } else { c.raised }, if on { c.accent } else { c.stroke })
+                    kova.win.icon(b, QUICK[k.to_u64()].1, q, kova.win.Fonts { icon: f.tiny, ..f }, if on { c.on_accent } else { c.text })
+                } } }
+                kova.win.text(b.dc, i.e.name, kova.geom.Rect.new(r.x + f.px(10), cell.bottom() + f.px(7), r.w - f.px(20), f.px(20)), f.small, ink, kova.win.LEFT)
+                kova.win.text(b.dc, if state.is_empty() { kova.win.local_text(i.e.created) } else { state }, kova.geom.Rect.new(r.x + f.px(10), cell.bottom() + f.px(26), r.w - f.px(20), f.px(18)), f.small, if state.is_empty() { c.secondary } else { tone }, kova.win.LEFT)
+            }
+            if focus && pos == v.lead && kova.win.W.send(v.shelf, 0x129, 0, 0) & 1 == 0 { kova.win.ring(b, r.inflate(-2), f.px(5), c.indicator) }
+        }
+        if v.loaded && v.shown.is_empty() {
+            let (head, line) = if v.items.is_empty() { (kova.t("Noch keine Aufnahmen", "No captures yet"), kova.t("Neue Screenshots, GIFs und Videos erscheinen hier.", "New screenshots, GIFs and videos appear here.")) } else { (kova.t("Nichts gefunden", "Nothing found"), kova.t("Ändere Suche oder Filter.", "Change the search or the filter.")) }
+            let y = area.h / 2 - f.px(60)
+            kova.win.icon(b, kova.win.FRAME, kova.geom.Rect.new(0, y, area.w, f.px(30)), f, c.disabled)
+            kova.win.text(b.dc, head, kova.geom.Rect.new(0, y + f.px(36), area.w, f.px(26)), f.strong, c.text, kova.win.CENTER)
+            kova.win.text(b.dc, line, kova.geom.Rect.new(0, y + f.px(62), area.w, f.px(22)), f.body, c.secondary, kova.win.CENTER)
+        }
+    }
+}
+
+priv fn View.paint(v: View) needs { kova.win.W, std.Unsafe } {
+    let s = kova.ui.get(v.style)
+    let (c, f) = (s.look, s.fonts)
+    let focus = kova.win.W.get_focus()
+    kova.win.paint_on(v.hwnd) { b, area =>
+        let dc = b.dc
+        kova.win.fill(dc, area, c.canvas)
+        let left = f.px(LEFT)
+        let name = kova.t("Verlauf", "History")
+        let (tw, _) = kova.win.measure(dc, name, f.title, 0)
+        kova.win.text(dc, name, kova.geom.Rect.new(left, f.px(20), tw + 8, f.px(40)), f.title, c.text, kova.win.LEFT)
+        let picked = v.picked().len()
+        let note = if !v.status.is_empty() { v.status.clone() } else if picked > 1 { kova.t("$picked von ${v.shown.len()} ausgewählt", "$picked of ${v.shown.len()} selected") } else if v.shown.is_empty() { "" } else { "${v.shown.len()}" }
+        kova.win.text(dc, note, kova.geom.Rect.new(left + tw + f.px(14), f.px(25), area.w - left - tw - f.px(14 + RIGHT + 146), f.px(36)), f.body, if v.problem && !v.status.is_empty() { c.danger } else { c.secondary }, kova.win.LEFT)
+        let search = kova.ui.child(v.hwnd, kova.ui.id(kova.ui.EDIT, SEARCH))
+        let e = kova.win.Edges { l: 0, t: 0, r: 0, b: 0 }
+        let _ = kova.win.W.window_rect(search, mut e)
+        let field = kova.geom.Rect.new(left, f.px(66), e.r - e.l + f.px(44), f.px(33))
+        kova.ui.field(b, field, s, focus == search)
+        kova.win.icon(b, 0xE721, kova.geom.Rect.new(left + f.px(8), field.y, f.px(20), field.h), kova.win.Fonts { icon: f.glyph, ..f }, c.secondary)
+        if v.ask is .None && picked == 0 { return }
+        let top = area.h - f.px(FOOT)
+        kova.win.fill(dc, kova.geom.Rect.new(0, top, area.w, 1), c.divider)
+        let .Some(act) = v.ask else { return }
+        let i = v.items[(v.shown[std.num.max(v.lead, 0).to_u64()])]
+        if act is .Rename {
+            let box_ = kova.ui.child(v.hwnd, kova.ui.id(kova.ui.EDIT, NAME))
+            let _ = kova.win.W.window_rect(box_, mut e)
+            kova.ui.field(b, kova.geom.Rect.new(left, top + f.px(12), e.r - e.l + f.px(24), f.px(33)), s, focus == box_)
+            return
+        }
+        kova.win.text(dc, if act is .DeleteOnline { kova.t("Online-Kopie von ${i.e.name} löschen?", "Delete the online copy of ${i.e.name}?") } else { kova.t("Entfernen? Die Online-Kopie bleibt, ihr Löschlink geht verloren.", "Remove? The online copy stays, and its deletion link is lost.") },
+            kova.geom.Rect.new(left, top, area.w - left - f.px(250), f.px(FOOT)), f.body, c.text, kova.win.LEFT)
+    }
+}

@@ -1,0 +1,59 @@
+/// Capture file names built from the user's template.
+namespace kova.names
+
+@derive(Copy) pub struct Stamp { pub year: u32, pub month: u32, pub day: u32, pub hour: u32, pub minute: u32, pub second: u32 }
+
+priv const MAX_CHARS: u64 = 120
+
+/// Expands the template into a file stem that is valid on NTFS.
+pub fn stem(template: str, t: Stamp) -> str {
+    let (year, month, day) = (pad(t.year, 4), pad(t.month, 2), pad(t.day, 2))
+    let (hour, minute, second) = (pad(t.hour, 2), pad(t.minute, 2), pad(t.second, 2))
+    let text = template
+        .replace("{date}", "${year}-${month}-${day}")
+        .replace("{time}", "${hour}-${minute}-${second}")
+        .replace("{year}", year).replace("{month}", month).replace("{day}", day)
+        .replace("{hour}", hour).replace("{minute}", minute).replace("{second}", second)
+    sanitize(text)
+}
+
+/// `stem.ext`, then `stem_1.ext` and so on.
+pub fn candidate(stem: str, ext: str, attempt: u32) -> str {
+    if attempt == 0 { "${stem}.${ext}" } else { "${stem}_${attempt}.${ext}" }
+}
+
+pub fn sanitize(name: str) -> str {
+    let out: str = ""
+    let count: u64 = 0
+    let from: u64 = 0
+    while from < name.len() && count < MAX_CHARS {
+        let next = from + 1
+        while next < name.len() && !name.is_char_boundary(next) { next += 1 }
+        let c: view str = name[from..next]
+        if name.byte(from) < 32 || name.byte(from) == 127 || "/\\:<>\"|?*{}".contains(c) { out.push("_") } else { out.push(c) }
+        count += 1
+        from = next
+    }
+    // Windows drops trailing dots and spaces, which would make two names collide.
+    let start: u64 = 0
+    let end = out.len()
+    while start < end && edge(out, start) { start += 1 }
+    while end > start && edge(out, end - 1) { end -= 1 }
+    let trimmed = out[start..end].clone()
+    if trimmed.is_empty() { return "KovaScreen" }
+    if is_device(trimmed) { "_${trimmed}" } else { trimmed }
+}
+
+priv fn edge(s: str, i: u64) -> bool { s.byte(i) == 46 || s.byte(i) == 32 }
+
+priv fn is_device(name: str) -> bool {
+    let base = std.text.ascii_lower_str(name.split(".")[0].trim())
+    if base == "con" || base == "prn" || base == "aux" || base == "nul" { return true }
+    base.len() == 4 && (base.starts_with("com") || base.starts_with("lpt")) && base.byte(3) >= 49 && base.byte(3) <= 57
+}
+
+pub fn pad(v: u32, width: u64) -> str {
+    let s = "$v"
+    while s.len() < width { s = "0${s}" }
+    s
+}

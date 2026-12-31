@@ -1,0 +1,839 @@
+/// The settings pages. Every change applies at once; the main window saves it and reports problems back.
+namespace kova.pages
+
+@derive(Copy, Eq) enum Kind { Actions, Group, Toggle, Select, Number, Text, Secret, Hotkey, Path, Button, Link, Fact, Note, Warn, Keys, Brand }
+/// `n` identifies the setting; the control for it uses the same number. `y` and `h` are filled in by the layout.
+struct Row { kind: Kind, n: u32, label: str, value: str, hint: str = "", error: str = "", off: bool = false, y: i32 = 0, h: i32 = 0 }
+
+struct View {
+    main: u64, hwnd: u64, style: u64, page: u32, secret: str, dir: str, s: kova.settings.Settings, errors: Vec<(u32, str)>, status: str, bad: bool = false,
+    has_key: bool, rows: Vec<Row>, scroll: i32 = 0, tall: i32 = 0,
+    /// Number settings whose value is typed instead of chosen.
+    custom: Vec<u32>,
+    /// The hotkey field that waits for a key, or 0.
+    typing: u32 = 0,
+    logo: u64 = 0,
+}
+
+shareable extern service Proc { @c_symbol("kova_pages_proc") fn proc() -> std.ffi.CFn<u64>; }
+pub fn register() needs { kova.win.W, Proc, std.Unsafe } { kova.win.register("KovaPage", Proc.proc(), 32512, 3) }
+
+// Buttons that are not settings
+priv const SAVE_KEY: u32 = 90
+priv const RESET_ALL: u32 = 91
+priv const REPOSITORY: u32 = 92
+priv const LICENSES: u32 = 93
+priv const DIAGNOSTICS: u32 = 94
+priv const CHANGE: u32 = 100
+priv const OPEN: u32 = 110
+priv const COPY: u32 = 120
+/// Added to the action number of a start button.
+priv const START: u32 = 200
+/// Added to a hotkey's number for its reset button.
+priv const RESET: u32 = 40
+// Path rows
+priv const SHOTS_DIR: u32 = 1
+priv const RECORDINGS_DIR: u32 = 2
+
+priv const LEFT: i32 = 29
+priv const RIGHT: i32 = 24
+priv const WIDEST: i32 = 760
+
+pub fn show(main: u64, parent: u64, style: u64, ctx: kova.capture.Ctx, page: u32, r: kova.panel.Report, area: kova.geom.Rect) -> u64
+    needs { kova.win.W, kova.win.Com, kova.ui.Ctl, kova.shell.Sh, std.sys.Env, std.Unsafe } {
+    let raw = std.hot.box_new<View>(View {
+        main, hwnd: 0, style, page, secret: ctx.secret.clone(), dir: ctx.dir.clone(), s: r.settings.clone(), errors: r.hotkey_errors.clone(), status: "",
+        has_key: page == kova.panel.UPLOAD && !kova.shell.load_secret(ctx.secret).is_empty(), rows: [], custom: [],
+    })
+    let hwnd = kova.win.W.create_window(0x00010000, kova.win.wide("KovaPage"), kova.win.wide(""), 0x46200000, area.x, area.y, area.w, area.h, parent, 0, kova.win.W.get_module(0), raw)
+    if hwnd == 0 { std.hot.box_drop<View>(raw); return 0 }
+    let v = std.hot.box_take<View>(raw)
+    v.hwnd = hwnd
+    kova.theme.scrollbars(hwnd, r.look)
+    if page == kova.panel.ABOUT { v.load_logo() }
+    v.build()
+    std.hot.box_put<View>(raw, move v)
+    let _ = kova.win.W.show(hwnd, 8)
+    let _ = kova.win.W.update_window(hwnd)
+    hwnd
+}
+
+@c_fn("kova_pages_proc")
+pub fn proc(h: u64, m: u32, wp: u64, lp: i64) -> i64 {
+    provide { std.sys.Host, kova.win.W, kova.ui.Ctl, kova.shell.Sh, kova.item.Ole, kova.mp4.Mf } { provide { std.Unsafe, kova.win.Com } {
+        match m {
+            kova.win.WM_DRAWITEM => { kova.ui.draw(kova.ui.item(lp)); return 1 },
+            // Windows asks for a disabled field as if it were a label.
+            kova.win.WM_CTLCOLOREDIT | kova.win.WM_CTLCOLORSTATIC => return kova.ui.edit_colors(wp, lp.to_u64()),
+            kova.win.WM_ERASEBKGND => return 1,
+            // The page itself has the focus while a hotkey is typed, and then wants every key.
+            kova.win.WM_GETDLGCODE => return 4,
+            _ => {},
+        }
+        let raw = kova.win.state_of(h, m, lp)
+        if raw == 0 { return kova.win.W.def_proc(h, m, wp, lp) }
+        if m == kova.win.WM_NCDESTROY {
+            let _ = kova.win.W.set_long(h, -21, 0)
+            let v = std.hot.box_into_inner<View>(raw)
+            if v.typing != 0 { let _ = kova.win.W.post(v.main, kova.msg.HOTKEYS, 0, 0) }
+            if v.logo != 0 { let _ = kova.win.W.destroy_icon(v.logo) }
+            return 0
+        }
+        let .Some(v) = std.hot.try_box_take<View>(raw) else { return kova.win.while_busy(h, m, wp, lp) }
+        let reply = v.handle(m, wp, lp)
+        std.hot.box_put<View>(raw, move v)
+        match reply {
+            .Value { v } => v,
+            .Modal { id } => { modal(h, raw, id.to_u32()); 1 },
+            _ => kova.win.W.def_proc(h, m, wp, lp),
+        }
+    } }
+}
+
+/// Popups and dialogs, run while the state is free.
+priv fn modal(h: u64, raw: u64, n: u32) needs { kova.item.Ole, kova.mp4.Mf, kova.shell.Sh, kova.ui.Ctl, kova.win.W, kova.win.Com, std.sys.Env, std.Unsafe } {
+    if n == CHANGE + SHOTS_DIR || n == CHANGE + RECORDINGS_DIR {
+        let films = n == CHANGE + RECORDINGS_DIR
+        let now = std.hot.try_with_box<View, str>(raw) { v => folder(v.s, films) } ?? ""
+        let .Some(dir) = kova.item.choose_folder(h, if films { kova.t("Ordner für Aufnahmen", "Folder for recordings") } else { kova.t("Ordner für Screenshots", "Folder for screenshots") }, now) else { return }
+        let .Some(v) = std.hot.try_box_take<View>(raw) else { return }
+        if films { v.s.storage.recording_dir = .Some(dir) } else { v.s.storage.capture_dir = .Some(dir) }
+        v.commit()
+        std.hot.box_put<View>(raw, move v)
+        return
+    }
+    let field = kova.ui.child(h, kova.ui.id(kova.ui.SELECT, n))
+    let e = kova.win.Edges { l: 0, t: 0, r: 0, b: 0 }
+    let _ = kova.win.W.window_rect(field, mut e)
+    let .Some((items, now)) = std.hot.try_with_box<View, (Vec<(u32, str)>, u32)>(raw) { v => (options(n), v.chosen(n)) } else { return }
+    // Offered only where Windows really has such an encoder.
+    if n == 24 && now != 2 && !kova.mp4.has_hardware() { items = [items[0].clone()] }
+    let pick = kova.tray.menu(h, items, .Some(kova.geom.Point { x: e.l, y: e.b + 2 }), now)
+    if pick == 0 || pick == now { return }
+    let .Some(v) = std.hot.try_box_take<View>(raw) else { return }
+    v.choose(n, pick)
+    std.hot.box_put<View>(raw, move v)
+}
+
+pub fn folder(s: kova.settings.Settings, films: bool) -> str needs { std.sys.Env } { if films { kova.files.recording_dir(s) } else { kova.files.capture_dir(s) } }
+
+// The settings behind the rows
+
+priv fn flag(s: kova.settings.Settings, n: u32) -> bool {
+    match n {
+        1 => s.general.launch_with_windows, 2 => s.general.start_minimized, 3 => s.general.notifications, 5 => s.general.animations, 6 => s.general.keep_in_tray,
+        7 => s.general.notify_screenshots, 8 => s.general.notify_recordings, 9 => s.general.notify_uploads, 17 => s.general.remember_page,
+        12 => s.capture.copy_to_clipboard, 13 => s.capture.copy_file_to_clipboard, 14 => s.capture.include_cursor, 15 => s.capture.play_sound,
+        23 => s.recording.include_cursor, 29 => s.recording.gif_cursor(), 39 => s.recording.show_controls,
+        30 => s.upload.enabled, 33 => s.upload.auto_upload_screenshots, 34 => s.upload.auto_upload_gifs, 36 => s.upload.copy_url, 37 => s.upload.copy_recording_path,
+        55 => s.storage.recording_dir is .None,
+        _ => false,
+    }
+}
+priv fn flip(mut s: kova.settings.Settings, n: u32) {
+    let on = !flag(s, n)
+    match n {
+        1 => s.general.launch_with_windows = on, 2 => s.general.start_minimized = on, 3 => s.general.notifications = on, 5 => s.general.animations = on, 6 => s.general.keep_in_tray = on,
+        7 => s.general.notify_screenshots = on, 8 => s.general.notify_recordings = on, 9 => s.general.notify_uploads = on, 17 => s.general.remember_page = on,
+        12 => s.capture.copy_to_clipboard = on, 13 => s.capture.copy_file_to_clipboard = on, 14 => s.capture.include_cursor = on, 15 => s.capture.play_sound = on,
+        23 => s.recording.include_cursor = on, 29 => s.recording.gif_include_cursor = .Some(on), 39 => s.recording.show_controls = on,
+        30 => s.upload.enabled = on, 33 => s.upload.auto_upload_screenshots = on, 34 => s.upload.auto_upload_gifs = on, 36 => s.upload.copy_url = on, 37 => s.upload.copy_recording_path = on,
+        _ => {},
+    }
+}
+
+/// Suggested values of the number settings, and the unit for typed ones.
+priv fn presets(n: u32) -> (Vec<(u32, str)>, str) needs { kova.win.W } {
+    match n {
+        16 => ([(0u32, kova.t("Keine", "None")), (1000, kova.t("1 Sekunde", "1 second")), (2000, kova.t("2 Sekunden", "2 seconds")), (3000, kova.t("3 Sekunden", "3 seconds")), (5000, kova.t("5 Sekunden", "5 seconds")), (10_000, kova.t("10 Sekunden", "10 seconds"))], "ms"),
+        25 => ([(0u32, kova.t("Unbegrenzt", "Unlimited")), (60, kova.t("1 Minute", "1 minute")), (300, kova.t("5 Minuten", "5 minutes")), (600, kova.t("10 Minuten", "10 minutes")), (1800, kova.t("30 Minuten", "30 minutes")), (3600, kova.t("1 Stunde", "1 hour"))], kova.t("Sekunden", "seconds")),
+        26 => ([(8u32, "8 MB"), (16, "16 MB"), (32, "32 MB"), (64, "64 MB"), (128, "128 MB")], "MB"),
+        27 => ([(0u32, kova.t("Originalbreite", "Full width")), (640, "640 px"), (800, "800 px"), (1280, "1280 px"), (1920, "1920 px")], "px"),
+        28 => ([(0u32, kova.t("Keiner", "None")), (3, kova.t("3 Sekunden", "3 seconds")), (5, kova.t("5 Sekunden", "5 seconds")), (10, kova.t("10 Sekunden", "10 seconds"))], kova.t("Sekunden", "seconds")),
+        38 => ([(8u32, "8 MB"), (16, "16 MB"), (32, "32 MB"), (64, "64 MB"), (128, "128 MB")], "MB"),
+        54 => ([(0u32, kova.t("Unbegrenzt", "Unlimited")), (100, "100"), (500, "500"), (2000, "2000"), (10_000, "10000")], kova.t("Einträge", "entries")),
+        11 => ([], "%"),
+        _ => ([], ""),
+    }
+}
+priv fn number(s: kova.settings.Settings, n: u32) -> u32 {
+    match n {
+        11 => s.capture.quality, 16 => s.capture.delay_ms, 25 => s.recording.max_duration_secs, 26 => s.recording.gif_max_size_mb, 27 => s.recording.gif_max_width,
+        28 => s.recording.countdown_secs, 38 => s.upload.max_upload_mb, _ => s.storage.history_limit,
+    }
+}
+priv fn set_number(mut s: kova.settings.Settings, n: u32, v: u32) {
+    match n {
+        11 => s.capture.quality = v, 16 => s.capture.delay_ms = v, 25 => s.recording.max_duration_secs = v, 26 => s.recording.gif_max_size_mb = v, 27 => s.recording.gif_max_width = v,
+        28 => s.recording.countdown_secs = v, 38 => s.upload.max_upload_mb = v, 54 => s.storage.history_limit = v, _ => {},
+    }
+    s.normalize()
+}
+
+/// The entries of a drop-down, numbered from 1.
+priv fn options(n: u32) -> Vec<(u32, str)> needs { kova.win.W } {
+    let names: Vec<str> = match n {
+        4 => [kova.t("Systemeinstellung", "System"), kova.t("Dunkel", "Dark"), kova.t("Hell", "Light")],
+        18 => [kova.t("Systemsprache", "System language"), "Deutsch", "English"],
+        19 => [kova.t("Verlauf", "History"), kova.t("Einstellungen", "Settings"), kova.t("Bereich aufnehmen", "Capture region")],
+        10 => ["PNG", "JPEG", kova.t("WebP (verlustfrei)", "WebP (lossless)")], 20 => ["30 FPS", "60 FPS"], 21 => ["10 FPS", "15 FPS", "20 FPS", "30 FPS"],
+        22 => [kova.t("Niedrig", "Low"), kova.t("Mittel", "Medium"), kova.t("Hoch", "High")],
+        24 => [kova.t("H.264, Prozessor", "H.264, processor"), kova.t("H.264, Grafikkarte", "H.264, graphics card")],
+        56 => [kova.t("Nichts tun", "Do nothing"), kova.t("Datei öffnen", "Open file"), kova.t("Im Ordner zeigen", "Show in folder")],
+        35 => [kova.t("Direkter Bildlink", "Direct image link"), kova.t("Seite bei vgy.me", "Page on vgy.me")],
+        _ => {
+            let all: Vec<str> = []
+            for (_, name) in presets(n).0 { all.push(name.clone()) }
+            all.push(kova.t("Eigener Wert", "Custom"))
+            all
+        },
+    }
+    let out: Vec<(u32, str)> = []
+    for i in 0..names.len() { out.push((i.to_u32() + 1, names[i].clone())) }
+    out
+}
+priv fn View.chosen(v: View, n: u32) -> u32 needs { kova.win.W } {
+    let s = v.s
+    match n {
+        4 => match s.general.theme { .System => 1, .Dark => 2, .Light => 3 },
+        18 => match s.general.language { .System => 1, .German => 2, .English => 3 },
+        19 => match s.general.tray_click { .History => 1, .Settings => 2, .Region => 3 },
+        10 => match s.capture.format { .Png => 1, .Jpeg => 2, .Webp => 3 },
+        20 => if s.recording.mp4_fps == 60 { 2 } else { 1 },
+        21 => match s.recording.gif_fps { 10 => 1, 15 => 2, 20 => 3, _ => 4 },
+        22 => match s.recording.quality { .Low => 1, .Medium => 2, .High => 3 },
+        24 => if s.recording.hardware_encoding { 2 } else { 1 },
+        56 => match s.recording.after { .Nothing => 1, .Open => 2, .Reveal => 3 },
+        35 => match s.upload.url_kind { .Direct => 1, .Page => 2 },
+        _ => {
+            let (list, _) = presets(n)
+            if !v.custom.contains(n) { for i in 0..list.len() { if list[i].0 == number(s, n) { return i.to_u32() + 1 } } }
+            list.len().to_u32() + 1
+        },
+    }
+}
+priv fn View.choose(mut v: View, n: u32, pick: u32) needs { kova.win.W, kova.ui.Ctl, std.sys.Env, std.Unsafe } {
+    match n {
+        4 => v.s.general.theme = match pick { 1 => .System, 2 => .Dark, _ => .Light },
+        18 => v.s.general.language = match pick { 1 => .System, 2 => .German, _ => .English },
+        19 => v.s.general.tray_click = match pick { 1 => .History, 2 => .Settings, _ => .Region },
+        10 => v.s.capture.format = match pick { 1 => .Png, 2 => .Jpeg, _ => .Webp },
+        20 => v.s.recording.mp4_fps = if pick == 2 { 60 } else { 30 },
+        21 => v.s.recording.gif_fps = match pick { 1 => 10, 2 => 15, 3 => 20, _ => 30 },
+        22 => v.s.recording.quality = match pick { 1 => .Low, 2 => .Medium, _ => .High },
+        24 => v.s.recording.hardware_encoding = pick == 2,
+        56 => v.s.recording.after = match pick { 1 => .Nothing, 2 => .Open, _ => .Reveal },
+        35 => v.s.upload.url_kind = if pick == 1 { .Direct } else { .Page },
+        _ => {
+            let (list, _) = presets(n)
+            v.custom = [k for k in v.custom if k != n]
+            if pick.to_u64() <= list.len() { set_number(mut v.s, n, list[pick.to_u64() - 1].0) } else {
+                v.custom.push(n)
+                v.sync()
+                let _ = kova.win.W.set_focus(kova.ui.child(v.hwnd, kova.ui.id(kova.ui.EDIT, n)))
+                return
+            }
+        },
+    }
+    v.commit()
+}
+
+pub fn binding(h: kova.settings.Hotkeys, n: u32) -> str {
+    match n {
+        40 => h.region_screenshot.clone(), 41 => h.window_screenshot.clone(), 42 => h.fullscreen_screenshot.clone(), 43 => h.all_monitors_screenshot.clone(), 44 => h.repeat_last_region.clone(),
+        45 => h.record_mp4.clone(), 46 => h.record_gif.clone(), 47 => h.stop_recording.clone(), 48 => h.pause_recording.clone(), 49 => h.open_history.clone(), _ => h.open_settings.clone(),
+    }
+}
+pub fn bind(mut h: kova.settings.Hotkeys, n: u32, text: str) {
+    let t = text.clone()
+    match n {
+        40 => h.region_screenshot = t, 41 => h.window_screenshot = t, 42 => h.fullscreen_screenshot = t, 43 => h.all_monitors_screenshot = t, 44 => h.repeat_last_region = t,
+        45 => h.record_mp4 = t, 46 => h.record_gif = t, 47 => h.stop_recording = t, 48 => h.pause_recording = t, 49 => h.open_history = t, _ => h.open_settings = t,
+    }
+}
+
+pub fn hotkey_name(n: u32) -> str needs { kova.win.W } {
+    match n {
+        40 => kova.t("Bereich", "Region"), 41 => kova.t("Fenster", "Window"), 42 => kova.t("Vollbild", "Full screen"), 43 => kova.t("Alle Monitore", "All displays"), 44 => kova.t("Letzter Bereich", "Last region"),
+        45 => kova.t("MP4 aufnehmen", "Record MP4"), 46 => kova.t("GIF aufnehmen", "Record GIF"), 47 => kova.t("Aufnahme stoppen", "Stop recording"), 48 => kova.t("Pause und weiter", "Pause and resume"),
+        49 => kova.t("Verlauf öffnen", "Open the history"), _ => kova.t("Einstellungen öffnen", "Open the settings"),
+    }
+}
+
+// Rows
+
+priv fn View.row(mut v: View, kind: Kind, n: u32, label: str, off: bool, hint: str) needs { kova.win.W } {
+    let value = match kind {
+        .Toggle => if flag(v.s, n) { kova.t("Ein", "on") } else { kova.t("Aus", "off") },
+        .Select => { let at = v.chosen(n); let name: str = ""; for (id, t) in options(n) { if id == at { name = t.clone() } }; name },
+        .Number => "${number(v.s, n)}",
+        .Text => v.s.storage.filename_template.clone(),
+        .Hotkey => binding(v.s.hotkeys, n),
+        _ => "",
+    }
+    v.rows.push(Row { kind, n, label: label.clone(), value, hint: hint.clone(), off })
+}
+priv fn View.say(mut v: View, kind: Kind, label: str, value: str) { v.rows.push(Row { kind, n: 0, label: label.clone(), value: value.clone() }) }
+/// A number with suggestions; the field to type one appears below when it is wanted.
+priv fn View.amount(mut v: View, n: u32, label: str, off: bool, hint: str) needs { kova.win.W } {
+    v.row(.Select, n, label, off, hint)
+    if v.chosen(n).to_u64() == options(n).len() { v.row(.Number, n, kova.t("Wert", "Value"), off, "") }
+}
+
+priv fn View.fill(mut v: View) needs { kova.win.W, std.sys.Env } {
+    v.rows.clear()
+    match v.page {
+        kova.panel.GENERAL => {
+            v.say(.Group, kova.t("Systemstart", "Startup"), "")
+            v.row(.Toggle, 1, kova.t("Mit Windows starten", "Start with Windows"), false, "")
+            v.row(.Toggle, 2, kova.t("Minimiert starten", "Start minimized"), false, kova.t("Aus: Beim Start öffnet sich dieses Fenster.", "Off: this window opens at the start."))
+            v.row(.Toggle, 6, kova.t("Beim Schließen im Tray weiterlaufen", "Keep running in the tray when closed"), false, kova.t("Aus: Mit dem Fenster endet auch Kova Screen.", "Off: closing the window ends Kova Screen."))
+            v.say(.Group, kova.t("Darstellung", "Appearance"), "")
+            v.row(.Select, 4, kova.t("Erscheinungsbild", "Theme"), false, "")
+            v.row(.Select, 18, kova.t("Sprache", "Language"), false, "")
+            v.row(.Toggle, 5, kova.t("Animationen", "Animations"), false, "")
+            v.say(.Group, kova.t("Benachrichtigungen", "Notifications"), "")
+            let off = !v.s.general.notifications
+            v.row(.Toggle, 3, kova.t("Benachrichtigungen anzeigen", "Show notifications"), false, kova.t("Fehler werden immer angezeigt.", "Problems are always shown."))
+            v.row(.Toggle, 7, kova.t("Erfolgreiche Screenshots", "Successful screenshots"), off, "")
+            v.row(.Toggle, 8, kova.t("Erfolgreiche Aufnahmen", "Successful recordings"), off, "")
+            v.row(.Toggle, 9, kova.t("Upload-Ergebnisse", "Upload results"), off, "")
+            v.say(.Group, kova.t("Verhalten", "Behavior"), "")
+            v.row(.Select, 19, kova.t("Klick auf das Tray-Symbol", "Click on the tray icon"), false, "")
+            v.row(.Toggle, 17, kova.t("Letzte Seite merken", "Remember the last page"), false, "")
+        },
+        kova.panel.SHOTS => {
+            v.say(.Actions, "", "")
+            v.say(.Group, kova.t("Aufnahme", "Capture"), "")
+            v.row(.Select, 10, kova.t("Dateiformat", "File format"), false, "")
+            if v.s.capture.format is .Jpeg { v.row(.Number, 11, kova.t("Qualität", "Quality"), false, "") }
+            v.amount(16, kova.t("Verzögerung", "Delay"), false, "")
+            v.row(.Toggle, 14, kova.t("Mauszeiger anzeigen", "Show mouse pointer"), false, "")
+            v.row(.Toggle, 15, kova.t("Auslöseton", "Shutter sound"), false, "")
+            v.say(.Group, kova.t("Zwischenablage", "Clipboard"), "")
+            v.row(.Toggle, 12, kova.t("Bild kopieren", "Copy image"), false, "")
+            v.row(.Toggle, 13, kova.t("Datei zusätzlich kopieren", "Copy the file as well"), !v.s.capture.copy_to_clipboard, kova.t("Manche Programme fügen dann einen Anhang statt eines Bildes ein.", "Some programs then paste an attachment instead of a picture."))
+            v.say(.Keys, "C", kova.t("Mit|kopierst du den HEX-Farbwert unter der Lupe.", "Press|to copy the HEX color under the magnifier."))
+        },
+        kova.panel.RECORDING => {
+            v.say(.Actions, "", "")
+            v.say(.Group, "MP4", "")
+            v.row(.Select, 20, kova.t("Bildrate", "Frame rate"), false, "")
+            v.row(.Select, 22, kova.t("Qualität", "Quality"), false, "")
+            v.row(.Select, 24, "Encoder", false, kova.t("Die Grafikkarte entlastet den Prozessor. Manche Treiber behalten danach etwas Speicher.", "The graphics card relieves the processor. Some drivers keep a little memory afterwards."))
+            v.row(.Toggle, 23, kova.t("Mauszeiger anzeigen", "Show mouse pointer"), false, "")
+            v.say(.Group, "GIF", "")
+            v.row(.Select, 21, kova.t("Bildrate", "Frame rate"), false, "")
+            v.amount(27, kova.t("Maximale Breite", "Maximum width"), false, kova.t("Breitere Aufnahmen werden verkleinert.", "Wider recordings are scaled down."))
+            v.amount(26, kova.t("Größenlimit", "Size limit"), false, kova.t("Ein GIF endet, sobald es diese Größe erreicht.", "A GIF ends when it reaches this size."))
+            v.row(.Toggle, 29, kova.t("Mauszeiger anzeigen", "Show mouse pointer"), false, "")
+            v.say(.Group, kova.t("Aufnahme", "Recording"), "")
+            v.amount(28, "Countdown", false, "")
+            v.amount(25, kova.t("Maximale Dauer", "Maximum length"), false, kova.t("Pausen zählen nicht mit.", "Pauses do not count."))
+            v.row(.Toggle, 39, kova.t("Aufnahmeleiste anzeigen", "Show the recording bar"), false, kova.t("Ohne Leiste beendest du die Aufnahme per Tastenkürzel oder Tray.", "Without the bar a shortcut or the tray ends the recording."))
+            v.row(.Select, 56, kova.t("Nach der Aufnahme", "After recording"), false, "")
+            v.row(.Toggle, 37, kova.t("Dateipfad kopieren", "Copy the file path"), false, "")
+        },
+        kova.panel.UPLOAD => {
+            let off = !v.s.upload.enabled
+            v.say(.Group, kova.t("Upload-Dienst", "Upload service"), "")
+            v.row(.Toggle, 30, kova.t("Upload aktivieren", "Turn on uploads"), false, "")
+            v.say(.Fact, kova.t("Anbieter", "Provider"), "vgy.me")
+            v.row(.Secret, kova.ui.SECRET, kova.t("Benutzerschlüssel", "User key"), off, if v.has_key { kova.t("Gespeichert in der Windows-Anmeldeinformationsverwaltung. Leer speichern entfernt ihn.", "Saved in Windows Credential Manager. Save an empty field to remove it.") } else { kova.t("Freiwillig. Liegt in der Windows-Anmeldeinformationsverwaltung, nie in einer Datei.", "Optional. Kept in Windows Credential Manager, never in a file.") })
+            v.say(.Note, if off { kova.t("Upload ist aus. Keine Datei verlässt deinen PC.", "Uploads are off. No file leaves your PC.") } else { kova.t("Dateien verlassen deinen PC nur, wenn du sie im Verlauf hochlädst oder unten den automatischen Upload einschaltest.", "Files leave your PC only when you upload them in the history or turn on automatic uploads below.") }, "")
+            v.say(.Group, kova.t("Automatischer Upload", "Automatic upload"), "")
+            v.row(.Toggle, 33, kova.t("Screenshots automatisch hochladen", "Upload screenshots automatically"), off, "")
+            v.row(.Toggle, 34, kova.t("GIFs automatisch hochladen", "Upload GIFs automatically"), off, "")
+            v.say(.Group, kova.t("Zwischenablage", "Clipboard"), "")
+            v.row(.Select, 35, kova.t("Linktyp", "Link type"), off, "")
+            v.row(.Toggle, 36, kova.t("Link nach Upload kopieren", "Copy the link after an upload"), off, "")
+            v.say(.Group, kova.t("Beschränkungen", "Limits"), "")
+            v.amount(38, kova.t("Maximale Größe", "Maximum size"), off, "")
+            v.say(.Fact, kova.t("Dateiformate", "File formats"), "PNG, JPEG, WebP, GIF")
+        },
+        kova.panel.HOTKEYS => {
+            let groups: Vec<(str, Vec<u32>)> = [("Screenshots", [40, 41, 42, 43, 44]), (kova.t("Bildschirmaufnahme", "Screen recording"), [45, 46, 48, 47]), (kova.t("Allgemeine Funktionen", "General"), [49, 50])]
+            for (title, list) in groups {
+                v.say(.Group, title, "")
+                for n in list {
+                    v.row(.Hotkey, n, hotkey_name(n), false, "")
+                    for (at, text) in v.errors.clone() { if at == n { v.rows[v.rows.len() - 1].error = text.clone() } }
+                }
+            }
+            v.say(.Group, kova.t("Auswahlwerkzeuge", "Selection tools"), "")
+            for (keys, name) in [
+                ("C", kova.t("HEX-Farbwert kopieren", "Copy the HEX color")), ("Enter", kova.t("Monitor aufnehmen", "Capture the display")), ("Space", kova.t("Letzten Bereich verwenden", "Use the last region")),
+                ("Left+Up+Right+Down", kova.t("Um 1 Pixel verschieben", "Move by 1 pixel")), ("Shift+Left", kova.t("Um 10 Pixel verschieben", "Move by 10 pixels")), ("Escape", kova.t("Abbrechen", "Cancel")),
+            ] { v.say(.Fact, name, "\t$keys") }
+            v.say(.Button, kova.t("Alle Standardbelegungen wiederherstellen", "Restore all default shortcuts"), kova.t("Zurücksetzen", "Reset"))
+            v.rows[v.rows.len() - 1].n = RESET_ALL
+        },
+        kova.panel.STORAGE => {
+            v.say(.Group, "Screenshots", "")
+            v.path(SHOTS_DIR, kova.t("Ordner", "Folder"))
+            v.say(.Group, kova.t("Aufnahmen", "Recordings"), "")
+            v.row(.Toggle, 55, kova.t("Gleichen Ordner verwenden", "Use the same folder"), false, "")
+            if !flag(v.s, 55) { v.path(RECORDINGS_DIR, kova.t("Ordner für MP4 und GIF", "Folder for MP4 and GIF")) }
+            v.say(.Group, kova.t("Dateinamen", "File names"), "")
+            v.row(.Text, 53, kova.t("Vorlage", "Template"), false, "{date} {time} {year} {month} {day} {hour} {minute} {second}")
+            v.say(.Fact, kova.t("Vorschau", "Preview"), "${kova.names.stem(v.s.storage.filename_template, kova.files.stamp())}.${kova.media.extension(v.s.capture.format)}")
+            v.say(.Fact, kova.t("Bei gleichem Namen", "If the name is taken"), kova.t("Nummer anhängen", "Add a number"))
+            v.say(.Group, kova.t("Verlauf", "History"), "")
+            v.amount(54, kova.t("Einträge behalten", "Entries to keep"), false, kova.t("Ältere Einträge werden vergessen, Dateien nie gelöscht.", "Older entries are forgotten; files are never deleted."))
+        },
+        _ => {
+            v.say(.Brand, "Kova Screen", "Version ${kova.VERSION}")
+            v.say(.Fact, "Build", "Windows x64, Blood ${kova.TOOLCHAIN}")
+            v.say(.Fact, kova.t("Lizenz", "License"), "MIT / Apache-2.0")
+            for (n, name, value) in [(REPOSITORY, kova.t("Projekt", "Project"), "github.com/cubiix3/Kova-Screen"), (LICENSES, kova.t("Drittanbieter", "Third-party components"), kova.t("Hinweise öffnen", "Open notices"))] { v.say(.Link, name, value); v.rows[v.rows.len() - 1].n = n }
+            v.say(.Button, kova.t("Diagnoseinformationen", "Diagnostics"), kova.t("Kopieren", "Copy"))
+            v.rows[v.rows.len() - 1].n = DIAGNOSTICS
+            v.say(.Note, kova.t("Kova Screen arbeitet offline. Es gibt keine Telemetrie.", "Kova Screen works offline. There is no telemetry."), "")
+        },
+    }
+    if !v.status.is_empty() { v.say(if v.bad { .Warn } else { .Note }, v.status.clone(), "") }
+}
+priv fn View.path(mut v: View, n: u32, label: str) needs { std.sys.Env } {
+    v.rows.push(Row { kind: .Path, n, label: label.clone(), value: folder(v.s, n == RECORDINGS_DIR) })
+}
+
+/// The controls of a row from right to left: kind, number, icon, text, width in design units.
+priv fn parts(r: Row) -> Vec<(u32, u32, u32, str, i32)> needs { kova.win.W } {
+    match r.kind {
+        .Toggle => [(kova.ui.TOGGLE, r.n, 0u32, "${r.label}: ${r.value}", 44)],
+        .Select => [(kova.ui.SELECT, r.n, 0u32, "${r.label}: ${r.value}", 165)],
+        .Hotkey => [
+            (kova.ui.ICON, r.n + RESET, 0xE7A7u32, kova.t("Standard wiederherstellen: ${r.label}", "Restore the default: ${r.label}"), 30), (kova.ui.ICON, r.n, 0xE70F, kova.t("Bearbeiten: ${r.label}", "Edit: ${r.label}"), 30),
+            (kova.ui.HOTKEY, r.n, 0, "${kova.t("Tasten drücken …", "Press the keys …")}: ${r.value}", 236),
+        ],
+        .Number => [(kova.ui.EDIT, r.n, 0u32, r.value.clone(), 165)],
+        .Text => [(kova.ui.EDIT, r.n, 0u32, r.value.clone(), 290)],
+        .Secret => [(kova.ui.BUTTON, SAVE_KEY, 0u32, kova.t("Speichern", "Save"), 100), (kova.ui.EDIT, r.n, 0, "", 180)],
+        .Path => [
+            (kova.ui.ICON, OPEN + r.n, 0xE838u32, kova.t("Ordner öffnen", "Open folder"), 32), (kova.ui.ICON, COPY + r.n, 0xE8C8, kova.t("Pfad kopieren", "Copy path"), 32),
+            (kova.ui.BUTTON, CHANGE + r.n, 0, kova.t("Ändern", "Change"), 100),
+        ],
+        .Button => [(kova.ui.BUTTON, r.n, 0u32, r.value.clone(), 130)],
+        .Link => [(kova.ui.LINK, r.n, 0u32, r.value.clone(), 260)],
+        _ => [],
+    }
+}
+/// The start buttons of a page: action number, icon, name.
+priv fn actions(page: u32) -> Vec<(u32, u32, str)> needs { kova.win.W } {
+    if page == kova.panel.RECORDING { return [(6u32, 0xE714u32, kova.t("MP4 aufnehmen", "Record MP4")), (7, 0xF4A9, kova.t("GIF aufnehmen", "Record GIF"))] }
+    [(1u32, kova.win.FRAME, kova.t("Bereich", "Region")), (2, 0xE7C4u32, kova.t("Fenster", "Window")), (3, 0xE7F4, kova.t("Vollbild", "Full screen"))]
+}
+/// The control of the start button at place `i`. The offset keeps the ids clear of Enter and Esc.
+priv fn start_id(i: u64, n: u32) -> u32 { kova.ui.id(if i == 0 { kova.ui.PRIMARY } else { kova.ui.BUTTON }, START + n) }
+
+/// Creates the controls of the page.
+priv fn View.build(mut v: View) needs { kova.win.W, kova.ui.Ctl, std.sys.Env, std.Unsafe } {
+    let _ = kova.win.W.send(v.hwnd, 0x0B, 0, 0)
+    let at = kova.win.W.get_focus()
+    let keep = if at != 0 && kova.win.W.get_parent(at) == v.hwnd { kova.win.W.get_long(at, -12).to_u32() } else { 0 }
+    // GW_CHILD, then GW_HWNDNEXT
+    let c = kova.win.W.related(v.hwnd, 5)
+    while c != 0 { let after = kova.win.W.related(c, 2); let _ = kova.win.W.destroy_window(c); c = after }
+    v.fill()
+    let none = kova.geom.Rect.new(0, 0, 0, 0)
+    for r in v.rows {
+        if r.kind is .Actions {
+            let list = actions(v.page)
+            for i in 0..list.len() { let _ = kova.ui.add(v.hwnd, v.style, start_id(i, 0) >> 12, START + list[i].0, list[i].1, list[i].2, false, none) }
+        }
+        let mine = parts(r)
+        // Created left to right, which is the tab order.
+        for i in 0..mine.len() {
+            let (kind, n, icon, name, _) = mine[mine.len() - 1 - i].clone()
+            let b = kova.ui.add(v.hwnd, v.style, kind, n, icon, name, if r.kind is .Secret { v.has_key } else { kind == kova.ui.TOGGLE && flag(v.s, n) }, none)
+            if r.kind is .Secret && kind == kova.ui.EDIT { let _ = kova.win.W.send(b, 0xCC, 0x2022, 0) }
+            if r.kind is .Number { let _ = kova.win.W.send(b, 0xC5, 7, 0) }
+            if r.off { let _ = kova.win.W.enable(b, 0) }
+        }
+    }
+    v.arrange()
+    if keep != 0 { let _ = kova.win.W.set_focus(kova.ui.child(v.hwnd, keep)) }
+    let _ = kova.win.W.send(v.hwnd, 0x0B, 1, 0)
+    let _ = kova.win.W.redraw(v.hwnd, 0, 0, 0x81)
+}
+
+/// Brings the controls in line with the settings. New controls are created only when the rows changed.
+priv fn View.sync(mut v: View) needs { kova.win.W, kova.ui.Ctl, std.sys.Env, std.Unsafe } {
+    let old = std.mem.replace(mut v.rows, [])
+    v.fill()
+    let same = old.len() == v.rows.len()
+    for i in 0..old.len() { same = same && i < v.rows.len() && old[i].kind == v.rows[i].kind && old[i].n == v.rows[i].n && old[i].label == v.rows[i].label && old[i].error == v.rows[i].error }
+    if !same { v.build(); return }
+    for i in 0..old.len() {
+        v.rows[i].y = old[i].y
+        v.rows[i].h = old[i].h
+        let r = v.rows[i]
+        if r.value == old[i].value && r.off == old[i].off { continue }
+        for (kind, n, _, name, _) in parts(r) {
+            let b = kova.ui.child(v.hwnd, kova.ui.id(kind, n))
+            if kind != kova.ui.EDIT || kova.win.W.get_focus() != b { let _ = kova.win.W.set_text(b, kova.win.wide(name)) }
+            if kind == kova.ui.TOGGLE { kova.ui.set_on(b, flag(v.s, n)) }
+            let _ = kova.win.W.enable(b, if r.off { 0 } else { 1 })
+            let _ = kova.win.W.invalidate_all(b, 0, 0)
+        }
+        let _ = kova.win.W.invalidate(v.hwnd, kova.win.Edges { l: 0, t: r.y - v.scroll, r: 10_000, b: r.y - v.scroll + r.h }, 0)
+    }
+}
+
+priv fn View.span(v: View) -> (i32, i32) needs { kova.win.W, std.Unsafe } {
+    let f = kova.ui.get(v.style).fonts
+    // With the scroll bar included, so its coming and going moves nothing.
+    let e = kova.win.Edges { l: 0, t: 0, r: 0, b: 0 }
+    let _ = kova.win.W.window_rect(v.hwnd, mut e)
+    let w = e.r - e.l
+    (f.px(LEFT), kova.geom.min(w - f.px(RIGHT), f.px(LEFT + WIDEST)))
+}
+
+/// Measures the rows and puts every control in its place.
+priv fn View.arrange(mut v: View) needs { kova.win.W, std.Unsafe } {
+    let f = kova.ui.get(v.style).fonts
+    let area = kova.win.client(v.hwnd)
+    let (left, right) = v.span()
+    let dc = kova.win.W.get_dc(v.hwnd)
+    // Heights add up in design units, so rounding does not pile up from row to row.
+    let y: i32 = 66
+    for i in 0..v.rows.len() {
+        let r = v.rows[i]
+        let tall = { let (_, px) = kova.win.measure(dc, if r.kind is .Hotkey { r.error } else { r.label }, f.small, right - left - f.px(4)); (px * 96 + f.dpi.to_i32() - 1) / f.dpi.to_i32() }
+        let h = match r.kind {
+            .Actions => { y = 86; 45 },
+            .Group => if i == 0 { 44 } else if i == 1 && v.rows[0].kind is .Actions { 57 } else { 55 },
+            .Note | .Warn => tall + 24,
+            .Keys => 82,
+            .Brand => 92,
+            .Path => 58,
+            .Hotkey => if r.error.is_empty() { 46 } else { 52 + tall },
+            _ => 46,
+        }
+        v.rows[i].y = f.px(y)
+        v.rows[i].h = f.px(y + h) - f.px(y)
+        y += h
+    }
+    let _ = kova.win.W.release_dc(v.hwnd, dc)
+    v.tall = f.px(y + 24)
+    v.scroll = kova.geom.clamp(v.scroll, 0, kova.geom.max(v.tall - area.h, 0))
+    kova.win.scroll_range(v.hwnd, v.tall, area.h, v.scroll)
+    for r in v.rows {
+        let top = r.y - v.scroll
+        if r.kind is .Actions {
+            let list = actions(v.page)
+            let (n, gap) = (list.len().to_i32(), f.px(9))
+            let room = right - left - (n - 1) * gap
+            for i in 0..list.len() {
+                let k = i.to_i32()
+                let (a, b) = (room * k / n, room * (k + 1) / n)
+                kova.ui.place(kova.ui.child(v.hwnd, start_id(i, list[i].0)), kova.geom.Rect.new(left + a + k * gap, top, b - a, r.h))
+            }
+            continue
+        }
+        let line = if r.kind is .Hotkey { f.px(46) } else { r.h }
+        let x = right
+        for (kind, n, _, _, w) in parts(r) {
+            let hh = f.px(if kind == kova.ui.EDIT { 20 } else if kind == kova.ui.TOGGLE { 24 } else if kind == kova.ui.ICON { 30 } else { 33 })
+            x -= f.px(w)
+            let inset = if kind == kova.ui.EDIT { f.px(12) } else { 0 }
+            let unit = if r.kind is .Number { f.px(58) } else { inset }
+            kova.ui.place(kova.ui.child(v.hwnd, kova.ui.id(kind, n)), kova.geom.Rect.new(x + inset, top + (line - hh) / 2, f.px(w) - inset - unit, hh))
+            x -= f.px(8)
+        }
+    }
+    let _ = kova.win.W.invalidate_all(v.hwnd, 0, 0)
+}
+
+priv fn View.commit(v: View) needs { kova.win.W } {
+    let _ = kova.win.W.post(v.main, kova.msg.SETTINGS, 0, std.hot.box_new_shared<kova.settings.Settings>(v.s.clone()).to_i64())
+}
+
+/// Reads an edit field back into the settings and shows the accepted value. Text that is no number changes nothing.
+priv fn View.accept(mut v: View, field: u64) needs { kova.win.W } {
+    let id = kova.win.W.get_long(field, -12).to_u32()
+    let n = id & 0xfff
+    if id >> 12 != kova.ui.EDIT || n == kova.ui.SECRET { return }
+    let typed = kova.win.text_of(field)
+    if n == 53 {
+        if typed == v.s.storage.filename_template { return }
+        v.s.storage.filename_template = typed
+        v.s.normalize()
+    } else {
+        if typed == "${number(v.s, n)}" { return }
+        let big = try { std.text.parse_u64(typed.trim())? } catch { _ => number(v.s, n).to_u64() }
+        set_number(mut v.s, n, if big > 1_000_000 { 1_000_000 } else { big.to_u32() })
+    }
+    let _ = kova.win.W.set_text(field, kova.win.wide(if n == 53 { v.s.storage.filename_template.clone() } else { "${number(v.s, n)}" }))
+    v.commit()
+}
+
+priv fn View.load_logo(mut v: View) needs { kova.win.W, std.Unsafe } {
+    if v.logo != 0 { let _ = kova.win.W.destroy_icon(v.logo) }
+    let n = kova.ui.get(v.style).fonts.px(56)
+    v.logo = kova.win.W.load_image(kova.win.W.get_module(0), 1, 1, n, n, 0)
+}
+
+priv fn View.handle(mut v: View, m: u32, wp: u64, lp: i64) -> kova.win.Reply needs { kova.win.W, kova.win.Com, kova.ui.Ctl, kova.shell.Sh, std.sys.Fs, std.sys.Env, std.Unsafe } {
+    let f = kova.ui.get(v.style).fonts
+    match m {
+        kova.win.WM_PAINT => v.paint(),
+        kova.win.WM_SIZE => { if !v.rows.is_empty() { v.arrange() } },
+        kova.win.WM_VSCROLL => { v.scroll = kova.win.scrolled(v.hwnd, wp, f.px(46)); v.arrange() },
+        kova.win.WM_MOUSEWHEEL => { v.scroll -= kova.win.hi_i16(wp.to_i64()) * f.px(92) / 120; v.arrange() },
+        kova.msg.RESTYLED => {
+            kova.theme.scrollbars(v.hwnd, kova.ui.get(v.style).look)
+            if v.logo != 0 { v.load_logo() }
+            v.build()
+        },
+        kova.msg.LEFT => v.end_typing(),
+        kova.ui.TIP => v.tip(wp.to_u32()),
+        kova.win.WM_KEYDOWN | kova.win.WM_SYSKEYDOWN | kova.win.WM_KEYUP | kova.win.WM_SYSKEYUP => {
+            let up = m == kova.win.WM_KEYUP || m == kova.win.WM_SYSKEYUP
+            if v.typing == 0 { return .Default }
+            // Windows reports Print Screen only when it is released.
+            if up == (wp.to_u32() == kova.hotkey.VK_PRINT) { v.typed(wp.to_u32()) }
+        },
+        kova.win.WM_COMMAND => return v.command((wp & 0xffff).to_u32(), (wp >> 16).to_u32() & 0xffff, lp.to_u64()),
+        kova.msg.REPORT => {
+            let r = std.hot.box_into_inner<kova.panel.Report>(lp.to_u64())
+            v.errors = r.hotkey_errors.clone()
+            if !r.problem.is_empty() || v.bad { v.status = r.problem.clone(); v.bad = !r.problem.is_empty() }
+            if wp == 1 { v.build() } else { v.sync() }
+        },
+        kova.win.WM_DESTROY => { v.accept(kova.win.W.get_focus()); return .Default },
+        _ => return .Default,
+    }
+    .Value { v: 0 }
+}
+
+priv fn View.tip(v: View, id: u32) needs { kova.win.W, std.Unsafe } {
+    let over = kova.ui.child(v.hwnd, id)
+    let text: str = ""
+    if id >> 12 == kova.ui.ICON { let name = kova.win.text_of(over); let at = std.text.find(name, ": ") ?? name.len(); text = name[0..at].clone() }
+    else { for r in v.rows { for (kind, n, _, _, _) in parts(r) { if kova.ui.id(kind, n) == id { text = r.hint.clone() } } } }
+    kova.tip.show(v.style, over, if id == 0 { "" } else { text })
+}
+
+priv fn View.tell(mut v: View, text: str, bad: bool) needs { kova.win.W, kova.ui.Ctl, std.sys.Env, std.Unsafe } {
+    v.status = text.clone()
+    v.bad = bad
+    v.sync()
+}
+
+priv fn View.command(mut v: View, id: u32, code: u32, from: u64) -> kova.win.Reply needs { kova.win.W, kova.win.Com, kova.ui.Ctl, kova.shell.Sh, std.sys.Fs, std.sys.Env, std.Unsafe } {
+    let done = kova.win.Reply.Value { v: 1 }
+    // Enter and Esc from the dialog keyboard handling carry no window.
+    if from == 0 {
+        if id == 1 { v.accept(kova.win.W.get_focus()); return done }
+        return .Value { v: 0 }
+    }
+    let (kind, n) = (id >> 12, id & 0xfff)
+    if kind == kova.ui.EDIT {
+        if code == 0x0200 { v.accept(from); let _ = kova.win.W.invalidate_all(v.hwnd, 0, 0) }
+        if code == 0x0100 { v.reveal(from); let _ = kova.win.W.invalidate_all(v.hwnd, 0, 0) }
+        return done
+    }
+    if code == 6 { v.reveal(from) }
+    if code != 0 { return done }
+    if kind != kova.ui.HOTKEY { v.end_typing() }
+    match kind {
+        kova.ui.TOGGLE => {
+            if n == 55 { v.s.storage.recording_dir = if flag(v.s, 55) { .Some(kova.files.capture_dir(v.s)) } else { .None } } else { flip(mut v.s, n) }
+            v.sync()
+            v.commit()
+        },
+        kova.ui.SELECT => return .Modal { id: n.to_u64() },
+        kova.ui.HOTKEY => v.start_typing(n),
+        kova.ui.ICON => {
+            if n >= COPY {
+                let text = folder(v.s, n - COPY == RECORDINGS_DIR)
+                try { kova.clipboard.set_text(v.main, text)?; v.tell(kova.t("Pfad kopiert.", "Path copied."), false) } catch { kova.Fault { text } => v.tell(text, true) }
+            } else if n >= OPEN {
+                let dir = folder(v.s, n - OPEN == RECORDINGS_DIR)
+                let _ = std.sys.Fs.make_dir_all(dir) ?? ()
+                if !kova.shell.open(dir) { v.tell(kova.t("Der Ordner konnte nicht geöffnet werden.", "The folder could not be opened."), true) }
+            } else if n >= 40 + RESET {
+                bind(mut v.s.hotkeys, n - RESET, binding(kova.settings.Settings.default().hotkeys, n - RESET))
+                v.commit()
+            } else { v.start_typing(n) }
+        },
+        _ => match n {
+            SAVE_KEY => {
+                let field = kova.ui.child(v.hwnd, kova.ui.id(kova.ui.EDIT, kova.ui.SECRET))
+                let key = kova.win.text_of(field).trim().clone()
+                try {
+                    kova.shell.store_secret(v.secret, key)?
+                    v.has_key = !key.is_empty()
+                    kova.ui.set_on(field, v.has_key)
+                    let _ = kova.win.W.set_text(field, kova.win.wide(""))
+                    v.tell(if v.has_key { kova.t("Schlüssel gespeichert.", "Key saved.") } else { kova.t("Schlüssel entfernt.", "Key removed.") }, false)
+                } catch { kova.Fault { text } => v.tell(text, true) }
+            },
+            RESET_ALL => { v.s.hotkeys = kova.settings.Settings.default().hotkeys; v.commit() },
+            REPOSITORY => { let _ = kova.shell.open("https://github.com/cubiix3/Kova-Screen") },
+            LICENSES => {
+                let exe = kova.shell.exe_path()
+                let local = "${exe[0..std.text.rfind(exe, "\\") ?? 0]}\\THIRD_PARTY_NOTICES.md"
+                let _ = kova.shell.open(if std.sys.Fs.exists(local) ?? false { local } else { "https://github.com/cubiix3/Kova-Screen/blob/main/THIRD_PARTY_NOTICES.md" })
+            },
+            DIAGNOSTICS => try { kova.clipboard.set_text(v.main, v.diagnostics())?; v.tell(kova.t("Diagnoseinformationen kopiert.", "Diagnostics copied."), false) } catch { kova.Fault { text } => v.tell(text, true) },
+            _ => {
+                if n > START { let _ = kova.win.W.post(v.main, kova.msg.ACTION, (n - START).to_u64(), 1) }
+                else if n > CHANGE && n < OPEN { return .Modal { id: n.to_u64() } }
+            },
+        },
+    }
+    done
+}
+
+/// Versions, displays and settings that help with a problem report; no paths, keys or links.
+priv fn View.diagnostics(v: View) -> str needs { kova.win.W, kova.shell.Sh, std.Unsafe } {
+    let lines: Vec<str> = ["Kova Screen ${kova.VERSION}, Blood ${kova.TOOLCHAIN}", "Windows build ${kova.shell.windows_build()}"]
+    for m in kova.screen.monitors() { lines.push("Display ${m.area.w}x${m.area.h} at ${m.area.x},${m.area.y}, ${m.dpi} dpi") }
+    let (c, r) = (v.s.capture, v.s.recording)
+    lines.push("Capture: ${c.format}, quality ${c.quality}, delay ${c.delay_ms} ms")
+    lines.push("Recording: MP4 ${r.mp4_fps} fps, ${r.quality}, hardware ${r.hardware_encoding}; GIF ${r.gif_fps} fps, width ${r.gif_max_width}, ${r.gif_max_size_mb} MB")
+    lines.push("Uploads: ${v.s.upload.enabled}")
+    for (n, text) in v.errors { lines.push("Shortcut $n: $text") }
+    std.text.join(lines, "\r\n")
+}
+
+/// Scrolls a control that got the focus into view.
+priv fn View.reveal(mut v: View, child: u64) needs { kova.win.W, std.Unsafe } {
+    let f = kova.ui.get(v.style).fonts
+    let e = kova.win.Edges { l: 0, t: 0, r: 0, b: 0 }
+    let _ = kova.win.W.window_rect(child, mut e)
+    let p = kova.win.Pt { x: e.l, y: e.t }
+    let _ = kova.win.W.screen_to_client(v.hwnd, mut p)
+    let (area, h, gap) = (kova.win.client(v.hwnd), e.b - e.t, f.px(16))
+    if p.y >= gap && p.y + h + gap <= area.h { return }
+    v.scroll += if p.y < gap { p.y - gap } else { p.y + h + gap - area.h }
+    v.arrange()
+}
+
+// Typing a hotkey
+
+priv fn View.start_typing(mut v: View, n: u32) needs { kova.win.W, std.Unsafe } {
+    v.end_typing()
+    v.typing = n
+    // The hotkeys rest meanwhile, or the pressed combination would start a capture.
+    let _ = kova.win.W.post(v.main, kova.msg.HOTKEYS, 1, 0)
+    let field = kova.ui.child(v.hwnd, kova.ui.id(kova.ui.HOTKEY, n))
+    kova.ui.set(v.style, kova.ui.Style { typing: field, ..kova.ui.get(v.style) })
+    let _ = kova.win.W.invalidate_all(field, 0, 0)
+    let _ = kova.win.W.set_focus(v.hwnd)
+}
+
+priv fn View.end_typing(mut v: View) needs { kova.win.W, std.Unsafe } {
+    if v.typing == 0 { return }
+    let field = kova.ui.child(v.hwnd, kova.ui.id(kova.ui.HOTKEY, v.typing))
+    v.typing = 0
+    let _ = kova.win.W.post(v.main, kova.msg.HOTKEYS, 0, 0)
+    kova.ui.set(v.style, kova.ui.Style { typing: 0, ..kova.ui.get(v.style) })
+    let _ = kova.win.W.invalidate_all(field, 0, 0)
+    if kova.win.W.get_focus() == v.hwnd { let _ = kova.win.W.set_focus(field) }
+}
+
+priv fn View.typed(mut v: View, vk: u32) needs { kova.win.W, std.Unsafe } {
+    if vk == 0x10 || vk == 0x11 || vk == 0x12 || vk == 0x5B || vk == 0x5C { return }
+    let mods: u32 = 0
+    for (key, bit) in [(0x11i32, kova.hotkey.CTRL), (0x10, kova.hotkey.SHIFT), (0x12, kova.hotkey.ALT), (0x5B, kova.hotkey.WIN), (0x5C, kova.hotkey.WIN)] { if kova.win.W.key_state(key) < 0 { mods = mods | bit } }
+    let k = kova.hotkey.Hotkey { mods, vk }
+    let n = v.typing
+    if vk == kova.hotkey.VK_ESCAPE && mods == 0 { v.end_typing(); return }
+    if kova.hotkey.key_name(vk) is .None { return }
+    // Backspace and Delete alone clear the field.
+    let text = if mods == 0 && (vk == 0x08 || vk == 0x2E) { "" } else { k.text() }
+    if !text.is_empty() && !k.is_safe() {
+        v.end_typing()
+        v.errors = [e.clone() for e in v.errors if e.0 != n]
+        v.errors.push((n, kova.t("${kova.combo(text)} würde normales Tippen blockieren. Nimm Strg, Alt oder Win dazu.", "$text would block normal typing. Add Ctrl, Alt or Win.")))
+        let raw = std.hot.box_new<kova.panel.Report>(kova.panel.Report { look: kova.ui.get(v.style).look, settings: v.s.clone(), hotkey_errors: v.errors.clone(), problem: "" })
+        let _ = kova.win.W.post(v.hwnd, kova.msg.REPORT, 0, raw.to_i64())
+        return
+    }
+    bind(mut v.s.hotkeys, n, text)
+    v.end_typing()
+    // The main window registers the hotkeys again when it applies the settings.
+    v.commit()
+}
+
+priv fn View.paint(v: View) needs { kova.win.W, std.Unsafe } {
+    let s = kova.ui.get(v.style)
+    let (c, f) = (s.look, s.fonts)
+    let (left, right) = v.span()
+    let focus = kova.win.W.get_focus()
+    kova.win.paint_on(v.hwnd) { b, area =>
+        let dc = b.dc
+        kova.win.fill(dc, area, c.canvas)
+        kova.win.text(dc, kova.panel.title(v.page), kova.geom.Rect.new(left - f.px(7), f.px(20) - v.scroll, right - left, f.px(40)), f.title, c.text, kova.win.LEFT)
+        for r in v.rows {
+            let y = r.y - v.scroll
+            if y > area.h || y + r.h < 0 { continue }
+            let label = if r.off { c.disabled } else { c.text }
+            match r.kind {
+                .Actions => continue,
+                .Group => { kova.win.text(dc, r.label, kova.geom.Rect.new(left, y + r.h - f.px(28), right - left, f.px(26)), f.group, c.text, kova.win.LEFT); continue },
+                .Note | .Warn => { kova.win.text(dc, r.label, kova.geom.Rect.new(left + f.px(2), y + f.px(12), right - left - f.px(4), r.h), f.small, if r.kind is .Warn { c.danger } else { c.secondary }, 0x0810); continue },
+                .Keys => {
+                    let mid = y + f.px(41)
+                    kova.win.icon(b, 0xEA80, kova.geom.Rect.new(left - f.px(1), mid - f.px(12), f.px(22), f.px(24)), f, c.secondary)
+                    let at = std.text.find(r.value, "|") ?? 0
+                    let x = left + f.px(32)
+                    for i in 0..2u64 {
+                        let text = if i == 0 { r.value[0..at].clone() } else { r.value[at + 1..r.value.len()].clone() }
+                        let (w, _) = kova.win.measure(dc, text, f.hint, 0)
+                        kova.win.text(dc, text, kova.geom.Rect.new(x, mid - f.px(12), w + 4, f.px(24)), f.hint, c.secondary, kova.win.LEFT)
+                        x += w + f.px(9)
+                        if i == 1 { break }
+                        let cap = kova.geom.Rect.new(x, mid - f.px(27) / 2, f.px(27), f.px(27))
+                        kova.win.round(b, cap, f.px(4), c.raised, c.stroke)
+                        kova.win.text(dc, r.label, cap, f.hint, c.text, kova.win.CENTER)
+                        x += f.px(27 + 10)
+                    }
+                    continue
+                },
+                .Brand => {
+                    kova.win.icon_at(b, v.logo, left, y + f.px(8), f.px(56))
+                    kova.win.text(dc, r.label, kova.geom.Rect.new(left + f.px(74), y + f.px(10), right - left - f.px(74), f.px(28)), f.group, c.text, kova.win.LEFT)
+                    kova.win.text(dc, r.value, kova.geom.Rect.new(left + f.px(74), y + f.px(38), right - left - f.px(74), f.px(22)), f.body, c.secondary, kova.win.LEFT)
+                    continue
+                },
+                _ => {},
+            }
+            let line = if r.kind is .Hotkey { f.px(46) } else { r.h }
+            kova.win.fill(dc, kova.geom.Rect.new(left, y + r.h - 1, right - left, 1), c.divider)
+            let used: i32 = 0
+            for (kind, n, _, _, w) in parts(r) {
+                if kind == kova.ui.EDIT {
+                    let box_ = kova.geom.Rect.new(right - used - f.px(w), y + (r.h - f.px(33)) / 2, f.px(w), f.px(33))
+                    kova.ui.field(b, box_, s, focus != 0 && focus == kova.ui.child(v.hwnd, kova.ui.id(kind, n)))
+                    if r.kind is .Number { kova.win.text(dc, presets(r.n).1, kova.geom.Rect.new(box_.x, box_.y, box_.w - f.px(12), box_.h), f.small, c.secondary, kova.win.RIGHT) }
+                }
+                used += f.px(w + 8)
+            }
+            let room = right - left - used - f.px(6)
+            if r.kind is .Path {
+                kova.win.text(dc, r.label, kova.geom.Rect.new(left + f.px(2), y + f.px(9), room, f.px(20)), f.body, label, kova.win.LEFT)
+                kova.win.text(dc, r.value, kova.geom.Rect.new(left + f.px(2), y + f.px(30), room, f.px(18)), f.small, c.secondary, kova.win.PATH)
+                continue
+            }
+            kova.win.text(dc, r.label, kova.geom.Rect.new(left + f.px(2), y - f.px(1), room, line), f.body, label, kova.win.LEFT)
+            if !r.error.is_empty() { kova.win.text(dc, r.error, kova.geom.Rect.new(left + f.px(2), y + f.px(42), right - left - f.px(4), r.h - f.px(42)), f.small, c.danger, 0x0810) }
+            if r.kind is .Fact {
+                if r.value.starts_with("\t") {
+                    let keys = r.value[1..r.value.len()].clone()
+                    // Separate keys stand side by side, a combination is joined by a plus.
+                    if keys.starts_with("Left+") {
+                        let x = right
+                        for k in ["Down", "Right", "Up", "Left"] { x = kova.win.keys(b, k, x, y + line / 2, f, c) - f.px(6) }
+                    } else { let _ = kova.win.keys(b, keys, right, y + line / 2, f, c) }
+                } else {
+                    let (lw, _) = kova.win.measure(dc, r.label, f.body, 0)
+                    kova.win.text(dc, r.value, kova.geom.Rect.new(left + lw + f.px(20), y - f.px(1), right - left - lw - f.px(20), line), f.body, c.secondary, kova.win.RIGHT)
+                }
+            }
+        }
+    }
+}

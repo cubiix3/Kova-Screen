@@ -1,0 +1,78 @@
+/// Clipboard writes. Another program may hold the clipboard for a moment, so opening is retried briefly.
+namespace kova.clipboard
+
+priv fn open(owner: u64) needs { kova.win.W } fails { kova.Fault } {
+    for i in 0..12 {
+        if i > 0 { kova.win.W.sleep(20) }
+        if kova.win.W.open_clipboard(owner) != 0 {
+            let _ = kova.win.W.empty_clipboard()
+            return
+        }
+    }
+    fail kova.Fault { text: kova.t("Ein anderes Programm benutzt gerade die Zwischenablage.", "Another program is using the clipboard.") }
+}
+
+/// A clipboard memory object. Windows owns it once `put` succeeded.
+priv fn put(format: u32, head: [u8], body: [u8], tail: u64) -> bool needs { kova.win.W } {
+    let mem = kova.win.W.global_alloc(0x42, head.len() + body.len() + tail)
+    if mem == 0 { return false }
+    let p = kova.win.W.global_lock(mem)
+    let _ = kova.win.W.copy_bytes_in(p, head, head.len())
+    let _ = kova.win.W.copy_bytes_in(p + head.len(), body, body.len())
+    let _ = kova.win.W.global_unlock(mem)
+    let ok = kova.win.W.set_clipboard(format, mem) != 0
+    if !ok { let _ = kova.win.W.global_free(mem) }
+    ok
+}
+
+priv fn utf16(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for u in kova.win.wide(s) { out.push((u & 255).to_u8()); out.push((u >> 8).to_u8()) }
+    out
+}
+
+pub fn set_text(owner: u64, text: str) needs { kova.win.W } fails { kova.Fault } {
+    open(owner)?
+    let ok = put(13, utf16(text), [], 0)
+    let _ = kova.win.W.close_clipboard()
+    if !ok { fail kova.Fault { text: kova.t("Windows hat den Text nicht angenommen.", "Windows did not accept the text.") } }
+}
+
+/// `png` may be empty and `file` may be empty. Programs pick the richest format they know.
+pub fn set_image(owner: u64, image: kova.pixels.Bitmap, png: [u8], file: str) needs { kova.win.W } fails { kova.Fault } {
+    open(owner)?
+    let ok = put(17, dib_header(image.w, image.h), image.px, 0)
+    if !png.is_empty() { ok = put(kova.win.W.clipboard_format(kova.win.wide("PNG")), png, [], 0) && ok }
+    if !file.is_empty() { ok = put_files([file.clone()]) && ok }
+    let _ = kova.win.W.close_clipboard()
+    if !ok { fail kova.Fault { text: kova.t("Windows hat das Bild nicht angenommen.", "Windows did not accept the image.") } }
+}
+
+pub fn set_files(owner: u64, paths: [str]) needs { kova.win.W } fails { kova.Fault } {
+    open(owner)?
+    let ok = put_files(paths)
+    let _ = kova.win.W.close_clipboard()
+    if !ok { fail kova.Fault { text: kova.t("Windows hat die Datei nicht angenommen.", "Windows did not accept the file.") } }
+}
+
+priv fn put_files(paths: [str]) -> bool needs { kova.win.W } {
+    // DROPFILES: offset of the list, unused point, wide characters. The list ends with a second NUL.
+    let head: Vec<u8> = Vec.filled(20, 0u8)
+    head[0] = 20
+    head[16] = 1
+    let list: Vec<u8> = []
+    for p in paths { list.push_bytes(utf16(p)) }
+    put(15, head, list, 2)
+}
+
+/// BITMAPV5HEADER for top-down BGRA in sRGB-compatible Windows color space.
+pub fn dib_header(w: u32, h: u32) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let words = [124u32, w, (-h.to_i32()).to_u32(), 0x0020_0001, 3, w * h * 4, 0, 0, 0, 0, 0x00ff0000, 0x0000ff00, 0x000000ff, 0xff000000, 0x57696E20]
+    for v in words { out.push_u32_le(v) }
+    let v: Vec<u8> = []
+    v.push_bytes(out.view_of())
+    v.resize_u8(124, 0)
+    v[108] = 4
+    v
+}

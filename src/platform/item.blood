@@ -1,0 +1,79 @@
+/// Shell items: the folder dialog and thumbnails from the Explorer cache.
+namespace kova.item
+
+shareable extern service Ole {
+    fn init(reserved: u64, kind: u32) -> i32 = "CoInitializeEx";
+    fn uninit() = "CoUninitialize";
+    fn create(@ptr class: [u8], outer: u64, ctx: u32, @ptr id: [u8], mut out: u64) -> i32 = "CoCreateInstance";
+    fn free(p: u64) = "CoTaskMemFree";
+    fn file_operation(@ptr mut what: [u64]) -> i32 = "SHFileOperationW";
+    fn parse(@ptr path: [u16], bind: u64, @ptr id: [u8], mut out: u64) -> i32 = "SHCreateItemFromParsingName";
+}
+
+/// Lets the user choose a folder. `None` when the dialog was cancelled. Runs its own message loop.
+pub fn choose_folder(owner: u64, title: str, now: str) -> Option<str> needs { Ole, kova.win.W, kova.win.Com, std.Unsafe } {
+    let started = Ole.init(0, 2) >= 0
+    let dialog: u64 = 0
+    let out: Option<str> = .None
+    if Ole.create(kova.win.guid("dc1c5a9c-e88a-4dde-a5a1-60f82a20aef7"), 0, 1, kova.win.guid("d57c7288-d4ad-4768-be02-9d969532d960"), mut dialog) >= 0 {
+        // Folders with a real path only.
+        let _ = kova.win.Com.c2(kova.win.method(dialog, 9), dialog, 0x60)
+        let text = kova.win.wide(title)
+        let mem = kova.win.block(text.len() * 2)
+        let _ = kova.win.W.copy_wide_in(mem, text, text.len() * 2)
+        let _ = kova.win.Com.c2(kova.win.method(dialog, 17), dialog, mem)
+        let start: u64 = 0
+        if Ole.parse(kova.win.wide(now), 0, kova.win.guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), mut start) >= 0 { let _ = kova.win.Com.c2(kova.win.method(dialog, 12), dialog, start) }
+        let result: u64 = 0
+        if kova.win.Com.c2(kova.win.method(dialog, 3), dialog, owner) >= 0 && kova.win.Com.o2(kova.win.method(dialog, 20), dialog, mut result) >= 0 {
+            let name: u64 = 0
+            if kova.win.Com.o3(kova.win.method(result, 5), result, 0x80058000, mut name) >= 0 {
+                out = .Some(kova.win.text_at(name))
+                Ole.free(name)
+            }
+        }
+        kova.win.drop_com(mut result)
+        kova.win.drop_com(mut start)
+        kova.win.release(mem)
+    }
+    kova.win.drop_com(mut dialog)
+    if started { Ole.uninit() }
+    out
+}
+
+/// A bitmap of the file's content that fits `w` x `h`, or 0. The caller deletes it. Needs COM on this thread.
+pub fn thumbnail(path: str, w: i32, h: i32) -> u64 needs { Ole, kova.win.Com, std.Unsafe } {
+    let (item, bmp) = (0u64, 0u64)
+    if Ole.parse(kova.win.wide(path), 0, kova.win.guid("bcc18b79-ba16-442f-80c4-8a59c30c463b"), mut item) < 0 { return 0 }
+    // Content only: a file type icon would say nothing.
+    let _ = kova.win.Com.o4(kova.win.method(item, 3), item, w.to_u64() | h.to_u64() << 32, 0x8, mut bmp)
+    kova.win.drop_com(mut item)
+    bmp
+}
+
+/// Length of a video in milliseconds, or 0. Needs COM on this thread.
+pub fn duration(path: str) -> u64 needs { Ole, kova.win.Com, std.Unsafe } {
+    let (item, ticks) = (0u64, 0u64)
+    // IShellItem2
+    if Ole.parse(kova.win.wide(path), 0, kova.win.guid("7e9fb0d3-919f-4307-ab2e-9b1860310c93"), mut item) < 0 { return 0 }
+    // PKEY_Media_Duration, in units of 100 ns
+    let key = kova.win.guid("64440490-4c8b-11d1-8b70-080036b11a03")
+    for b in [3u8, 0, 0, 0] { key.push(b) }
+    let _ = kova.win.Com.g3(kova.win.method(item, 19), item, key, mut ticks)
+    kova.win.drop_com(mut item)
+    ticks / 10_000
+}
+
+/// Moves files to the Recycle Bin. Windows asks first when a drive has none.
+pub fn recycle(paths: [str]) -> bool needs { Ole, kova.win.W } {
+    let list: Vec<u16> = []
+    for p in paths { for u in kova.win.wide(p) { list.push(u) } }
+    list.push(0)
+    let mem = kova.win.block(list.len() * 2)
+    let _ = kova.win.W.copy_wide_in(mem, list, list.len() * 2)
+    // SHFILEOPSTRUCTW: window, FO_DELETE, from, to, flags, results. Allow undo, no confirmation, silent, warn before a real deletion.
+    let what: Vec<u64> = [0, 3, mem, 0, 0x4454, 0, 0]
+    let ok = Ole.file_operation(mut what) == 0 && what[4] >> 32 == 0
+    kova.win.release(mem)
+    ok
+}
