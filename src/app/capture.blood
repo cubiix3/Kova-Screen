@@ -1,0 +1,93 @@
+/// Turns a chosen source into a saved, copied and recorded screenshot. Runs on its own thread.
+namespace kova.capture
+
+/// What every worker needs to know about this instance.
+pub struct Ctx { pub main: u64, pub dir: str, pub secret: str }
+
+pub enum Source { Ready { image: kova.pixels.Bitmap }, Area { area: kova.geom.Rect }, Window { hwnd: u64 } }
+pub struct Job { pub ctx: Ctx, pub settings: kova.settings.Settings, pub source: Source, pub area: kova.geom.Rect }
+/// What a note is about; the user can turn notes off by topic.
+@derive(Copy, Eq) pub enum Topic { App, Shot, Film, Upload }
+/// Problems are shown even when notifications are off. `path` adds the file's picture and actions; whoever drops the note deletes `thumb`.
+pub struct Note { pub title: str, pub body: str, pub problem: bool = false, pub topic: Topic = .App, pub path: str = "", pub thumb: u64 = 0 }
+/// Room for the picture on a card, in pixels.
+pub const THUMB_W: i32 = 216
+pub const THUMB_H: i32 = 144
+
+/// A small copy of the image as a GDI bitmap, or 0.
+priv fn thumb(b: kova.pixels.Bitmap) -> u64 needs { kova.win.W } {
+    let (w, h) = kova.pin.fit(b.w.to_i32(), b.h.to_i32(), THUMB_W, THUMB_H)
+    let (from, to) = try { (kova.win.Surface.new(b.w.to_i32(), b.h.to_i32())?, kova.win.Surface.new(w, h)?) } catch { kova.Fault { .. } => return 0 }
+    let _ = kova.win.W.copy_bytes_in(from.bits, b.px, b.px.len())
+    let _ = kova.win.W.stretch_mode(to.dc, 4)
+    let _ = kova.win.W.stretch(to.dc, 0, 0, w, h, from.dc, 0, 0, from.w, from.h, kova.win.SRCCOPY)
+    from.free()
+    to.keep_bitmap()
+}
+pub struct Done { pub note: Note, pub upload: Option<kova.upload.Job> }
+
+shareable extern service Threads { @c_symbol("kova_shot_thread") fn shot() -> std.ffi.CFn<u64>; }
+
+pub fn start(move job: Job) -> bool needs { kova.win.W, Threads } {
+    let raw = std.hot.box_new_shared<Job>(move job)
+    if kova.win.spawn(Threads.shot(), raw) { return true }
+    std.hot.box_drop<Job>(raw)
+    false
+}
+
+@c_fn("kova_shot_thread") pub fn shot_thread(raw: u64) -> u32 {
+    provide { std.sys.Host, kova.win.W, kova.win.Kernels, kova.screen.Threads, kova.history.Sql, kova.shell.Sh, kova.gpu.Rt } { provide { std.Unsafe, kova.win.Com } {
+        let job = std.hot.box_into_inner<Job>(raw)
+        let main = job.ctx.main
+        kova.gpu.enter()
+        let done = try { run(job)? } catch { kova.Fault { text } => Done { note: Note { title: kova.t("Screenshot fehlgeschlagen", "Screenshot failed"), body: text, problem: true, topic: .Shot }, upload: .None } }
+        kova.gpu.leave()
+        let _ = kova.win.W.post(main, kova.msg.SHOT_DONE, 0, std.hot.box_new_shared<Done>(move done).to_i64())
+    } }
+    0
+}
+
+priv fn run(job: Job) -> Done needs { std.sys.Fs, std.sys.Env, kova.win.W, kova.win.Com, kova.win.Kernels, kova.screen.Threads, kova.history.Sql, kova.shell.Sh, kova.gpu.Rt, std.Unsafe } fails { kova.Fault } {
+    let c = job.settings.capture
+    let image = match job.source {
+        .Ready { image } => image.clone(),
+        .Area { area } => kova.screen.shot(area, c.include_cursor)?,
+        // The screen itself is the way out when a window refuses to be captured.
+        .Window { hwnd } => kova.gpu.window_shot(hwnd, c.include_cursor) ?? kova.screen.shot(kova.screen.frame(hwnd), c.include_cursor)?,
+    }
+    let data = kova.media.encode(image, c.format, c.quality)?
+    let warnings: Vec<str> = []
+    let path = kova.files.save(job.settings, kova.media.extension(c.format), data) catch { kova.Fault { text } => { warnings.push(kova.t("Nicht gespeichert. $text", "Not saved. $text")); "" } }
+    let copied = false
+    if c.copy_to_clipboard {
+        let other: Vec<u8> = if c.format is .Png { [] } else { kova.media.png(image) }
+        try {
+            kova.clipboard.set_image(job.ctx.main, image, if c.format is .Png { data } else { other }, if c.copy_file_to_clipboard { path } else { "" })?
+            copied = true
+        } catch { kova.Fault { text } => warnings.push(kova.t("Nicht in die Zwischenablage kopiert. $text", "Not copied to the clipboard. $text")) }
+    }
+    if kova.gpu.is_hdr(job.area) { warnings.push(kova.t("Der Monitor zeigt HDR, das Bild ist in SDR gespeichert.", "The display shows HDR; the picture was saved in SDR.")) }
+    let id: i64 = 0
+    if !path.is_empty() { id = record(job.ctx, job.settings, path, .Image, data.len(), image.w, image.h) }
+    if c.play_sound && (copied || !path.is_empty()) { kova.shell.shutter() }
+    let u = job.settings.upload
+    Done {
+        note: Note {
+            problem: path.is_empty() || !copied && c.copy_to_clipboard, topic: .Shot, path: path.clone(), thumb: thumb(image),
+            title: if !path.is_empty() { kova.t("Screenshot gespeichert", "Screenshot saved") } else if copied { kova.t("Screenshot kopiert", "Screenshot copied") } else { kova.t("Screenshot nicht gespeichert", "Screenshot not saved") },
+            body: if warnings.is_empty() { kova.history.file_name(path) } else { std.text.join(warnings, "\n") },
+        },
+        upload: if u.enabled && u.auto_upload_screenshots && !path.is_empty() { .Some(kova.upload.Job { ctx: job.ctx.clone(), settings: job.settings.clone(), path, id }) } else { .None },
+    }
+}
+
+/// Adds the file to the history. The history is a convenience, so its errors never fail a capture.
+pub fn record(ctx: Ctx, s: kova.settings.Settings, path: str, kind: kova.history.Kind, size: u64, w: u32, h: u32) -> i64 needs { kova.win.W, kova.history.Sql } {
+    try {
+        let db = kova.history.Db.open("${ctx.dir}\\history.db")?
+        let id = db.insert(path, kind, size, w, h) ?? 0
+        let _ = db.prune(s.storage.history_limit) ?? ()
+        db.close()
+        id
+    } catch { kova.Fault { .. } => 0 }
+}

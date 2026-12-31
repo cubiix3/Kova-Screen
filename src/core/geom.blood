@@ -1,0 +1,67 @@
+/// Physical-pixel geometry in virtual-desktop coordinates (which may be negative).
+namespace kova.geom
+
+@derive(Copy, Eq, Show) pub struct Point { pub x: i32, pub y: i32 }
+@derive(Copy, Eq, Show) pub struct Rect { pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
+
+pub fn Rect.new(x: i32, y: i32, w: i32, h: i32) -> Rect { Rect { x, y, w, h } }
+pub fn Rect.right(r: Rect) -> i32 { r.x + r.w }
+pub fn Rect.bottom(r: Rect) -> i32 { r.y + r.h }
+pub fn Rect.is_empty(r: Rect) -> bool { r.w <= 0 || r.h <= 0 }
+pub fn Rect.area(r: Rect) -> i64 { if r.is_empty() { 0 } else { r.w.to_i64() * r.h.to_i64() } }
+
+pub fn Rect.from_corners(a: Point, b: Point) -> Rect {
+    let (x, y) = (min(a.x, b.x), min(a.y, b.y))
+    Rect { x, y, w: max(a.x, b.x) - x, h: max(a.y, b.y) - y }
+}
+
+pub fn Rect.contains(r: Rect, p: Point) -> bool {
+    p.x >= r.x && p.y >= r.y && p.x < r.right() && p.y < r.bottom()
+}
+
+pub fn Rect.intersect(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (max(a.x, b.x), max(a.y, b.y))
+    let (w, h) = (min(a.right(), b.right()) - x, min(a.bottom(), b.bottom()) - y)
+    if w <= 0 || h <= 0 { Rect { x, y, w: 0, h: 0 } } else { Rect { x, y, w, h } }
+}
+
+pub fn Rect.union(a: Rect, b: Rect) -> Rect {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    let (x, y) = (min(a.x, b.x), min(a.y, b.y))
+    Rect { x, y, w: max(a.right(), b.right()) - x, h: max(a.bottom(), b.bottom()) - y }
+}
+
+pub fn Rect.inflate(r: Rect, by: i32) -> Rect { Rect { x: r.x - by, y: r.y - by, w: r.w + 2 * by, h: r.h + 2 * by } }
+pub fn Rect.offset(r: Rect, dx: i32, dy: i32) -> Rect { Rect { x: r.x + dx, y: r.y + dy, w: r.w, h: r.h } }
+
+/// The parts of `a` outside `b`: at most four rectangles.
+pub fn Rect.minus(a: Rect, b: Rect) -> Vec<Rect> {
+    let cut = a.intersect(b)
+    if cut.is_empty() { return if a.is_empty() { [] } else { [a] } }
+    let parts = [
+        Rect.new(a.x, a.y, a.w, cut.y - a.y),
+        Rect.new(a.x, cut.bottom(), a.w, a.bottom() - cut.bottom()),
+        Rect.new(a.x, cut.y, cut.x - a.x, cut.h),
+        Rect.new(cut.right(), cut.y, a.right() - cut.right(), cut.h),
+    ]
+    [p for p in parts if !p.is_empty()]
+}
+
+/// Index of the area that shares the most pixels with `r`; the later one wins a tie.
+pub fn best_overlap(r: Rect, areas: [Rect]) -> Option<u64> {
+    let best: Option<u64> = .None
+    let most: i64 = 1
+    for i in 0..areas.len() {
+        let shared = r.intersect(areas[i]).area()
+        if shared >= most { best = .Some(i); most = shared }
+    }
+    best
+}
+
+pub fn min(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+pub fn max(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+/// Clamps into `lo..=hi`; `lo` wins when the range is empty.
+pub fn clamp(v: i32, lo: i32, hi: i32) -> i32 { max(min(v, hi), lo) }
+/// 96-dpi design units to physical pixels.
+pub fn dp(v: i32, dpi: u32) -> i32 { ((v.to_i64() * dpi.to_i64() + 48) / 96).to_i32() }

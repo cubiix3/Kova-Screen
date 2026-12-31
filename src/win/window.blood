@@ -1,0 +1,184 @@
+/// Window plumbing: one state box per window, taken for the duration of a message.
+namespace kova.win
+
+/// What a window wants after it handled a message and its state is stored again.
+pub enum Reply {
+    Default,
+    Value { v: i64 },
+    /// Destroys the window.
+    Close,
+    /// Menus, dialogs and message boxes run their own message loop, so they must not hold the state.
+    Modal { id: u64 },
+}
+
+/// The state handle passed to `open`, or 0 before creation and after destruction.
+pub fn state_of(h: u64, m: u32, lp: i64) -> u64 needs { W, std.Unsafe } {
+    if m == WM_NCCREATE {
+        let state = peek(lp.to_u64())
+        let _ = W.set_long(h, -21, state)
+        return state
+    }
+    W.get_long(h, -21)
+}
+
+/// A message that arrived while the state was in use. An unpainted area stays invalid, so Windows asks again.
+pub fn while_busy(h: u64, m: u32, wp: u64, lp: i64) -> i64 needs { W } {
+    if m == WM_PAINT { return 0 }
+    if m == WM_ERASEBKGND { return 1 }
+    W.def_proc(h, m, wp, lp)
+}
+
+/// Call first. A foreign DLL next to the program, for example in the download folder, is then never loaded.
+pub fn system_dlls_only() needs { W } { let _ = W.dll_folders(0x800) }
+
+pub fn register(class: str, proc: std.ffi.CFn<u64>, cursor: u64, style: u32) needs { W, std.Unsafe } {
+    let name = wide(class)
+    // The class keeps no pointer to its name, so a temporary block is enough.
+    let p = block(name.len() * 2)
+    let _ = W.copy_wide_in(p, name, name.len() * 2)
+    let inst = W.get_module(0)
+    let icon = W.load_image(inst, 1, 1, 0, 0, 0x8040)
+    let _ = W.register_class(WndClass { size: 80, style, proc, cls_extra: 0, wnd_extra: 0, inst, icon, cursor: if cursor == 0 { 0 } else { W.load_cursor(0, cursor) }, brush: 0, menu: 0, name: p, icon_sm: icon })
+    release(p)
+}
+
+pub fn open(class: str, title: str, ex: u32, style: u32, r: kova.geom.Rect, parent: u64, state: u64) -> u64 needs { W } {
+    W.create_window(ex, wide(class), wide(title), style, r.x, r.y, r.w, r.h, parent, 0, W.get_module(0), state)
+}
+
+/// Leaves a window out of screen captures. Returns whether that worked. The variable exists for the pictures in the interface tests.
+pub fn hide_from_captures(h: u64) -> bool needs { W, std.sys.Env } {
+    if std.sys.Env.var_non_empty("KOVA_TEST_VISIBLE") is .Some(_) { return true }
+    W.set_affinity(h, 0x11) != 0
+}
+
+/// Takes the keyboard focus even when another program is in front.
+pub fn focus(h: u64) needs { W } {
+    let pid: u32 = 0
+    let other = W.window_thread(W.get_foreground(), mut pid)
+    let me = W.thread_id()
+    let join = other != 0 && other != me && W.attach_input(me, other, 1) != 0
+    let _ = W.bring_to_top(h)
+    let _ = W.set_foreground(h)
+    let _ = W.set_focus(h)
+    if join { let _ = W.attach_input(me, other, 0) }
+}
+
+pub fn text_of(h: u64) -> str needs { W } {
+    let n = W.text_length(h)
+    if n <= 0 { return "" }
+    let buf: Vec<u16> = Vec.filled(n.to_u64() + 1, 0u16)
+    let got = W.get_text(h, mut buf, n + 1)
+    narrow(buf[0..kova.geom.max(got, 0).to_u64()])
+}
+
+pub fn lo_i16(v: i64) -> i32 { let x = (v & 0xffff).to_i32(); if x >= 0x8000 { x - 0x10000 } else { x } }
+pub fn hi_i16(v: i64) -> i32 { lo_i16(v >> 16) }
+
+pub const WM_DESTROY: u32 = 0x0002
+pub const WM_SIZE: u32 = 0x0005
+pub const WM_ACTIVATE: u32 = 0x0006
+pub const WM_SETFOCUS: u32 = 0x0007
+pub const WM_KILLFOCUS: u32 = 0x0008
+pub const WM_PAINT: u32 = 0x000F
+pub const WM_CLOSE: u32 = 0x0010
+pub const WM_CANCELMODE: u32 = 0x001F
+pub const WM_NCCALCSIZE: u32 = 0x0083
+pub const WM_NCACTIVATE: u32 = 0x0086
+pub const WM_NCMOUSEMOVE: u32 = 0x00A0
+pub const WM_NCLBUTTONDOWN: u32 = 0x00A1
+pub const WM_NCLBUTTONUP: u32 = 0x00A2
+pub const WM_NCLBUTTONDBLCLK: u32 = 0x00A3
+pub const WM_NCMOUSELEAVE: u32 = 0x02A2
+pub const WM_SYSCOMMAND: u32 = 0x0112
+pub const WM_ENDSESSION: u32 = 0x0016
+pub const WM_ERASEBKGND: u32 = 0x0014
+pub const WM_SETTINGCHANGE: u32 = 0x001A
+pub const WM_SETCURSOR: u32 = 0x0020
+pub const WM_MOUSEACTIVATE: u32 = 0x0021
+pub const WM_GETMINMAXINFO: u32 = 0x0024
+pub const WM_DRAWITEM: u32 = 0x002B
+pub const WM_CONTEXTMENU: u32 = 0x007B
+pub const WM_DISPLAYCHANGE: u32 = 0x007E
+pub const WM_NCCREATE: u32 = 0x0081
+pub const WM_NCDESTROY: u32 = 0x0082
+pub const WM_NCHITTEST: u32 = 0x0084
+pub const WM_GETDLGCODE: u32 = 0x0087
+pub const WM_KEYDOWN: u32 = 0x0100
+pub const WM_KEYUP: u32 = 0x0101
+pub const WM_SYSKEYDOWN: u32 = 0x0104
+pub const WM_SYSKEYUP: u32 = 0x0105
+pub const WM_COMMAND: u32 = 0x0111
+pub const WM_TIMER: u32 = 0x0113
+pub const WM_VSCROLL: u32 = 0x0115
+pub const WM_CTLCOLOREDIT: u32 = 0x0133
+pub const WM_CTLCOLORSTATIC: u32 = 0x0138
+pub const WM_MOUSEMOVE: u32 = 0x0200
+pub const WM_LBUTTONDOWN: u32 = 0x0201
+pub const WM_LBUTTONUP: u32 = 0x0202
+pub const WM_LBUTTONDBLCLK: u32 = 0x0203
+pub const WM_RBUTTONDOWN: u32 = 0x0204
+pub const WM_RBUTTONUP: u32 = 0x0205
+pub const WM_MOUSEWHEEL: u32 = 0x020A
+pub const WM_CAPTURECHANGED: u32 = 0x0215
+pub const WM_MOUSELEAVE: u32 = 0x02A3
+pub const WM_MOVING: u32 = 0x0216
+pub const WM_DPICHANGED: u32 = 0x02E0
+pub const WM_HOTKEY: u32 = 0x0312
+pub const WM_USER: u32 = 0x0400
+
+/// The invalid area of a window as separate rectangles. Call before `begin_paint`.
+pub fn dirty_rects(h: u64) -> Vec<kova.geom.Rect> needs { W } {
+    let rgn = W.create_rgn(0, 0, 0, 0)
+    let out: Vec<kova.geom.Rect> = []
+    if W.update_region(h, rgn, 0) > 1 {
+        let data: Vec<i32> = Vec.filled((W.region_size(rgn, 0, 0) / 4).to_u64(), 0i32)
+        let _ = W.region_data(rgn, (data.len() * 4).to_u32(), mut data)
+        let at: u64 = 8
+        while at + 4 <= data.len() {
+            out.push(kova.geom.Rect { x: data[at], y: data[at + 1], w: data[at + 2] - data[at], h: data[at + 3] - data[at + 1] })
+            at += 4
+        }
+    }
+    let _ = W.delete_object(rgn)
+    out
+}
+/// Sent by the message loop to dialog-like windows for Ctrl plus the key in `wParam`.
+pub const WM_ACCEL: u32 = 0x0450
+
+/// Keeps a resizable window at or above a size in design units.
+pub fn min_size(h: u64, lp: i64, w: i32, hh: i32) needs { W, std.Unsafe } {
+    let dpi = W.window_dpi(h)
+    poke(lp.to_u64() + 24, kova.geom.dp(w, dpi).to_u64() | kova.geom.dp(hh, dpi).to_u64() << 32)
+}
+
+/// Sets the range of the window's vertical scroll bar, which hides itself when `page` covers `all`.
+pub fn scroll_range(h: u64, all: i32, page: i32, pos: i32) needs { W } {
+    let _ = W.set_scroll(h, 1, ScrollInfo { size: 28, mask: 7, min: 0, max: kova.geom.max(all - 1, 0), page: kova.geom.max(page, 0).to_u32(), pos, track: 0 }, 1)
+}
+
+/// The new position after a WM_VSCROLL.
+pub fn scrolled(h: u64, wp: u64, line: i32) -> i32 needs { W } {
+    let i = ScrollInfo { size: 28, mask: 23, min: 0, max: 0, page: 0, pos: 0, track: 0 }
+    let _ = W.get_scroll(h, 1, mut i)
+    let to = match wp & 0xffff { 0 => i.pos - line, 1 => i.pos + line, 2 => i.pos - i.page.to_i32(), 3 => i.pos + i.page.to_i32(), 4 | 5 => i.track, 6 => 0, 7 => i.max, _ => i.pos }
+    kova.geom.clamp(to, 0, kova.geom.max(i.max + 1 - i.page.to_i32(), 0))
+}
+
+pub fn client(h: u64) -> kova.geom.Rect needs { W } {
+    let e = Edges { l: 0, t: 0, r: 0, b: 0 }
+    let _ = W.client_rect(h, mut e)
+    e.rect()
+}
+
+/// Seconds since 1970 as local date and time.
+pub fn local_text(unix: i64) -> str needs { W } {
+    let ticks = (unix + 11_644_473_600) * 10_000_000
+    let zero = SysTime { year: 0, month: 0, dow: 0, day: 0, hour: 0, minute: 0, second: 0, ms: 0 }
+    let (utc, t) = (zero, zero)
+    let _ = W.file_time(mut ticks, mut utc)
+    let _ = W.to_local(0, mut utc, mut t)
+    let clock = "${two(t.hour)}:${two(t.minute)}"
+    kova.t("${two(t.day)}.${two(t.month)}.${t.year} $clock", "${t.year}-${two(t.month)}-${two(t.day)} $clock")
+}
+priv fn two(n: u16) -> str { if n < 10 { "0$n" } else { "$n" } }

@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="apps/kova-screen/icons/128x128.png" alt="" width="96" height="96">
+<img src="assets/icon.png" alt="" width="96" height="96">
 
 # Kova Screen
 
@@ -35,15 +35,23 @@ account and no cloud. It takes screenshots, quickly.
 
 Part of the Kova family, alongside [Kova Image](https://github.com/cubiix3/Kova-Image).
 
+| Dark | Light |
+| --- | --- |
+| ![Screenshot settings in the dark theme](Docs/images/settings.png) | ![History in the light theme](Docs/images/history.png) |
+
 ## Why Kova Screen
 
-|  |  |
-| --- | --- |
-| ⚡ **Native capture path** | The selector and the recorder controls are plain Win32. No web view sits between the hotkey and your pixels. |
-| 🎯 **Exact pixels** | Per-Monitor DPI V2 and physical-pixel capture, mixed scaling included. What you release on is what lands in the file. |
-| 🧠 **Honest results** | A locked clipboard or a failed upload never reads as a failed screenshot. You get *"Screenshot saved / Upload failed"*. |
-| 🪶 **Light at idle** | A tray icon and a hotkey listener. No capture session, GPU device, web view or polling loop until you press a key. |
-| 🔒 **Offline by default** | No telemetry, no update check, no account. Upload is off until you turn it on. |
+- **One native program.** 2.5 MB, written in [Blood](https://github.com/anomalyco/blood) on
+  Win32, Direct3D and Media Foundation. No web view, no runtime to install.
+- **Exact pixels.** Per-Monitor DPI V2 and physical-pixel capture, mixed scaling
+  included. What you release on is what lands in the file.
+- **Separate results.** A locked clipboard or a failed upload never reads as a
+  failed screenshot. You get *"Screenshot saved / Upload failed"*.
+- **Light at idle.** About 10 MB of memory and no measurable CPU time in the
+  tray. There is no capture session, GPU device or polling loop until you press
+  a key. The [measurements](Docs/PERFORMANCE.md) are in the repository.
+- **Offline by default.** No telemetry, no update check, no account. Upload is
+  off until you turn it on.
 
 ## Features
 
@@ -88,11 +96,12 @@ Screenshots still capture immediately on release.
 
 - **MP4**: H.264 through Media Foundation at 30 or 60 FPS. Software encoding
   by default; hardware encoding is optional and marked experimental.
-- **GIF**: 10, 15, 20 or 30 FPS. Frames are quantised on their own thread and
-  streamed straight to the file, with no temporary frame folder. Wide GIFs are
-  scaled down (1280 px by default) and a size budget stops runaway files.
+- **GIF**: 10, 15, 20 or 30 FPS, streamed straight to the file, with no
+  temporary frame folder. Wide GIFs are scaled down (1280 px by default) and a
+  size budget stops runaway files.
 - Record a region, a window (followed as it moves) or a whole display, with an
-  optional countdown.
+  optional countdown. A region that spans two displays records the one that
+  shows most of it.
 - A small overlay shows the elapsed time, **Pause** and **Stop**, and is kept
   out of the recording itself.
 
@@ -107,14 +116,14 @@ MP4 recordings are video-only. GIFs have no audio either.
   apps that accept file drops.
 - **Uploaded**, if you enable it, to [vgy.me](https://vgy.me) (screenshots and
   GIFs; vgy.me does not accept MP4), with the link copied for you if you like.
-- **Recent Captures** lists everything with open, reveal, copy image, copy
-  file, copy path, upload and delete, and refreshes as you capture.
-- **Pin** a screenshot from Recent Captures to keep a movable reference image
-  above other windows. Use its Copy button or Ctrl+C to copy the original
-  image, and Close or Esc to dismiss it.
+- **History** shows everything as a grid or list with search, sorting and a
+  type filter. Open, reveal, copy as image, file or path, rename, pin, upload,
+  or move to the Recycle Bin.
+- **Pin** a screenshot to keep it as a movable reference above other windows.
+  Zoom with the wheel, change the opacity, copy with Ctrl+C, close with Esc.
 
-Settings and Recent Captures support Dark, Light and System themes. Open
-windows update when the preference changes; System follows Windows.
+The interface follows the Dark, Light or System theme and is available in
+English and German.
 
 ### Displays
 
@@ -134,6 +143,7 @@ displays are saved in SDR, and the notice tells you when that happened.
 | Record MP4 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd> |
 | Record GIF | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>G</kbd> |
 | Stop recording | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd> |
+| Pause, History, Settings | not assigned |
 
 Every binding can be changed in Settings. Two actions on the same shortcut are
 refused, however the modifiers are written, and if another application already
@@ -146,6 +156,10 @@ setting off when it registers the key, so the key reaches Kova Screen instead.
 
 ## Install
 
+> [!NOTE]
+> This page describes version 1.0.0, which is not released yet. The latest release is still 0.1.4.
+> To use 1.0.0 now, [build it from source](#build-from-source).
+
 1. Download `Kova-Screen_<version>_x64-setup.exe` from the
    [latest release](https://github.com/cubiix3/Kova-Screen/releases/latest).
 2. Run it. It installs per user, so no administrator rights are needed.
@@ -154,8 +168,12 @@ setting off when it registers the key, so the key reaches Kova Screen instead.
 It uninstalls cleanly through **Settings › Apps**. Prefer not to install? The
 release also has a **portable ZIP** that runs from any folder.
 
-**Requirements:** Windows 10 1903 or newer, or Windows 11. WebView2 is
-preinstalled on current systems; the installer fetches it if it is missing.
+**Requirements:** 64-bit Windows 10 1903 or newer, or Windows 11, and a processor
+with AVX2 (Intel since 2013, AMD since 2015). It is tested on Windows 11. Windows N
+editions need the Media Feature Pack for MP4.
+
+Updating from 0.1 keeps your settings, history, captures and shortcuts. Exit the
+old version from its tray icon first.
 
 <details>
 <summary>Verify a download</summary>
@@ -166,6 +184,8 @@ Compare the hash with `SHA256SUMS.txt` on the release page:
 Get-FileHash .\Kova-Screen_*_x64-setup.exe -Algorithm SHA256
 ```
 
+For unattended setups, `/S` installs silently and `/D=C:\Folder` picks the folder.
+
 </details>
 
 ## Privacy
@@ -174,73 +194,29 @@ Get-FileHash .\Kova-Screen_*_x64-setup.exe -Algorithm SHA256
   The only request the app can make is an upload you turned on.
 - **Your upload key stays in Windows Credential Manager.** Settings can save it
   and ask whether one exists, but nothing can read it back out, and it never
-  appears in a log or an error message.
+  appears in an error message. The app writes no log.
 - **Deletion links are secrets.** They are stored locally so you can revoke an
-  upload later, and are kept out of logs, debug output and the UI.
+  upload later, and are never shown.
 - **About › Releases** opens GitHub in your browser. That request is your
   browser's, not the app's.
 
 ## Build from source
 
-You need [Rust](https://rustup.rs) (pinned in `rust-toolchain.toml`),
-[Node.js](https://nodejs.org) 20 or newer, and the MSVC build tools from Visual
-Studio's *Desktop development with C++* workload.
+You need 64-bit Windows, PowerShell 7 and the MSVC libraries with a Windows SDK
+from Visual Studio's *Desktop development with C++* workload. The pinned Blood
+compiler and LLVM are downloaded into `.toolchain/` and checked by hash.
 
 ```powershell
 git clone https://github.com/cubiix3/Kova-Screen
 cd Kova-Screen
-cd ui; npm ci; cd ..
-
-# Run with hot reload
-npx @tauri-apps/cli@2 dev --config apps/kova-screen/tauri.conf.json
-
-# Build the installer into target/release/bundle/nsis/
-npx @tauri-apps/cli@2 build --config apps/kova-screen/tauri.conf.json
+./scripts/setup.ps1            # once
+./scripts/build.ps1            # build/KovaScreen.exe
+./scripts/build.ps1 -Test      # with the tests CI runs
+./scripts/build.ps1 -Package   # setup, portable ZIP and checksums in build/dist
 ```
 
-Not in a Developer PowerShell? `scripts/cargo-msvc.ps1` finds Visual Studio and
-runs cargo inside its environment.
-
-<details>
-<summary>The checks CI runs</summary>
-
-```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace -- --test-threads=1
-cd ui && npm run lint && npm run build
-```
-
-Some tests capture the real screen. On a locked workstation or a session with
-no display they skip and print the reason instead of failing.
-
-</details>
-
-<details>
-<summary>Architecture</summary>
-
-```
-kova-screen-core   types, settings, filename templating, paths
-kova-capture       WGC + GDI capture, monitors, windows, DPI, frame sessions
-kova-encode        PNG/JPEG/WebP, streaming GIF, H.264 MP4 via Media Foundation
-kova-platform      clipboard, credentials, hotkeys, autostart, native overlays
-kova-upload        provider abstraction + vgy.me
-kova-history       SQLite capture history
-apps/kova-screen   tray app, capture pipeline, IPC commands
-ui/                settings and history windows
-```
-
-**Capture is native, settings are a web view.** The selector sits between the
-hotkey and the screenshot, so its startup time *is* how fast the app feels,
-and the recorder overlay has to be excluded from the recording it controls.
-Settings and history are opened occasionally and are easier to lay out as a
-web view.
-
-**Upload never decides whether a capture succeeded.** Only grabbing and
-encoding the pixels can fail the operation. Saving, the clipboard, the history
-row and the upload are warnings beside a capture that already worked.
-
-</details>
+[Architecture](Docs/ARCHITECTURE.md) explains how the parts fit together,
+[Features and tests](Docs/FEATURES.md) what is checked and how.
 
 ## Roadmap
 
@@ -263,8 +239,7 @@ Issues and pull requests are welcome; start with
 
 Licensed under either the [Apache License 2.0](LICENSE-APACHE) or the
 [MIT license](LICENSE-MIT), at your option, like the rest of the Kova family.
-Dependency licenses are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md);
-none is GPL, LGPL-only or AGPL.
+Third-party licenses are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 Flameshot and ShareX were a functional inspiration. No code from either is used
 here.

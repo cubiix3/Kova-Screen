@@ -7,11 +7,32 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+Version 1.0.0: Kova Screen is rewritten as one native program in Blood. Settings,
+history, captures, the upload key, shortcuts and the autostart entry of 0.1 are
+kept. WebView2 is no longer needed.
+
 ### Added
 
+- A new interface for settings and history in a dark and a light theme, in
+  English and German.
+- History as grid or list, with search, sorting, type filter, multiple
+  selection, renaming and the Recycle Bin.
+- Hotkeys for pausing a recording and for opening history and settings.
+- Pinned screenshots can be zoomed and made transparent.
+- A separate folder for recordings, and an action after a recording.
+- Setup options `/S` and `/D=`, and a silent uninstall command.
 - HEX color readout in the screenshot magnifier, with C to copy the color.
 - Move and resize a recording region before confirming with Enter.
-- Pin screenshots from Recent Captures in a native floating reference window.
+- Pin screenshots from the history in a floating reference window.
+
+### Changed
+
+- Requires a processor with AVX2.
+- The software encoder for MP4 uses four threads, which more than halves its
+  memory on processors with many cores.
+- Windows are covered by one selector per display, so mixed scaling draws
+  sharply everywhere.
+- Deleting a capture moves it to the Recycle Bin.
 
 ### Fixed
 

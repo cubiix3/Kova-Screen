@@ -1,0 +1,232 @@
+/// Text and simple shapes on a surface. Colors are `0xRRGGBB`.
+namespace kova.win
+
+pub const LEFT: u32 = 0x8824
+pub const CENTER: u32 = 0x0825
+pub const RIGHT: u32 = 0x8826
+/// Wrapped lines, cut off with an ellipsis.
+pub const WRAP: u32 = 0x8810
+/// One line; the middle of a long path is left out.
+pub const PATH: u32 = 0x4824
+
+/// `icon` is the standard icon size, `glyph` the one in small buttons, `tiny` the one of drop-down arrows, `cap` the one of the title bar.
+@repr(C) @derive(Copy) pub struct Fonts {
+    pub dpi: u32, pub body: u64, pub small: u64, pub hint: u64, pub strong: u64, pub group: u64, pub title: u64,
+    pub icon: u64, pub glyph: u64, pub tiny: u64, pub cap: u64,
+}
+
+pub fn Fonts.new(dpi: u32) -> Fonts needs { W } {
+    // Windows 10 has neither the variable text font nor the Fluent icons.
+    let new = has("Segoe UI Variable Text")
+    let (text, big, icons) = if new { ("Segoe UI Variable Text", "Segoe UI Variable Display", "Segoe Fluent Icons") } else { ("Segoe UI", "Segoe UI", "Segoe MDL2 Assets") }
+    Fonts {
+        dpi, body: font(text, 16, 400, dpi), small: font(text, 13, 400, dpi), hint: font(text, 14, 400, dpi), strong: font(text, 15, 700, dpi), group: font(big, 18, 700, dpi), title: font(big, 27, 700, dpi),
+        icon: font(icons, 21, 400, dpi), glyph: font(icons, 16, 400, dpi), tiny: font(icons, 13, 400, dpi), cap: font(icons, 12, 400, dpi),
+    }
+}
+pub fn Fonts.px(f: Fonts, v: i32) -> i32 { kova.geom.dp(v, f.dpi) }
+pub fn Fonts.free(f: Fonts) needs { W } { for h in [f.body, f.small, f.hint, f.strong, f.group, f.title, f.icon, f.glyph, f.tiny, f.cap] { let _ = W.delete_object(h) } }
+
+priv fn font(face: str, px: i32, weight: i32, dpi: u32) -> u64 needs { W } {
+    W.create_font(-kova.geom.dp(px, dpi), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, wide(face))
+}
+priv fn has(face: str) -> bool needs { W } {
+    let (dc, f) = (W.create_dc(0), font(face, 15, 400, 96))
+    let old = W.select(dc, f)
+    let buf: Vec<u16> = Vec.filled(64, 0u16)
+    let n = W.text_face(dc, 64, mut buf)
+    let _ = W.select(dc, old)
+    let _ = W.delete_object(f)
+    let _ = W.delete_dc(dc)
+    n > 1 && narrow(buf[0..n.to_u64() - 1]) == face
+}
+
+pub fn color(rgb: u32) -> u32 { (rgb & 0xff) << 16 | rgb & 0xff00 | rgb >> 16 & 0xff }
+
+pub fn fill(dc: u64, r: kova.geom.Rect, rgb: u32) needs { W } {
+    if r.is_empty() { return }
+    let b = W.create_brush(color(rgb))
+    let _ = W.fill_rect(dc, edges(r), b)
+    let _ = W.delete_object(b)
+}
+
+/// A frame of `t` pixels just inside `r`.
+pub fn frame(dc: u64, r: kova.geom.Rect, t: i32, rgb: u32) needs { W } {
+    fill(dc, kova.geom.Rect.new(r.x, r.y, r.w, t), rgb)
+    fill(dc, kova.geom.Rect.new(r.x, r.bottom() - t, r.w, t), rgb)
+    fill(dc, kova.geom.Rect.new(r.x, r.y + t, t, r.h - 2 * t), rgb)
+    fill(dc, kova.geom.Rect.new(r.right() - t, r.y + t, t, r.h - 2 * t), rgb)
+}
+
+pub fn text(dc: u64, s: str, r: kova.geom.Rect, font: u64, rgb: u32, how: u32) needs { W } {
+    let old = W.select(dc, font)
+    let _ = W.text_color(dc, color(rgb))
+    let _ = W.back_mode(dc, 1)
+    let e = edges(r)
+    let _ = W.draw_text(dc, wide(s), -1, mut e, how)
+    let _ = W.select(dc, old)
+}
+
+/// Width and height of `s`; `width` above 0 wraps the text.
+pub fn measure(dc: u64, s: str, font: u64, width: i32) -> (i32, i32) needs { W } {
+    let old = W.select(dc, font)
+    let e = Edges { l: 0, t: 0, r: width, b: 0 }
+    let _ = W.draw_text(dc, wide(s), -1, mut e, if width > 0 { 0x0C10 } else { 0x0C20 })
+    let _ = W.select(dc, old)
+    (e.r, e.b)
+}
+
+/// A filled rectangle with smooth corners and a one-pixel border, blended over what is there.
+pub fn round(s: Surface, r: kova.geom.Rect, radius: i32, rgb: u32, border: u32) needs { W, std.Unsafe } {
+    let k = kova.geom.min(radius, kova.geom.min(r.w, r.h) / 2)
+    fill(s.dc, kova.geom.Rect.new(r.x + k, r.y, r.w - 2 * k, r.h), rgb)
+    fill(s.dc, kova.geom.Rect.new(r.x, r.y + k, k, r.h - 2 * k), rgb)
+    fill(s.dc, kova.geom.Rect.new(r.right() - k, r.y + k, k, r.h - 2 * k), rgb)
+    if border != rgb {
+        fill(s.dc, kova.geom.Rect.new(r.x + k, r.y, r.w - 2 * k, 1), border)
+        fill(s.dc, kova.geom.Rect.new(r.x + k, r.bottom() - 1, r.w - 2 * k, 1), border)
+        fill(s.dc, kova.geom.Rect.new(r.x, r.y + k, 1, r.h - 2 * k), border)
+        fill(s.dc, kova.geom.Rect.new(r.right() - 1, r.y + k, 1, r.h - 2 * k), border)
+    }
+    let _ = W.gdi_flush()
+    for y in 0..k { for x in 0..k {
+        let (dx, dy) = (k.to_f64() - x.to_f64() - 0.5, k.to_f64() - y.to_f64() - 0.5)
+        let d = k.to_f64() - (dx * dx + dy * dy).sqrt()
+        let (outer, inner) = (part(d + 0.5), part(d - 0.5))
+        for p in [(r.x + x, r.y + y), (r.right() - 1 - x, r.y + y), (r.x + x, r.bottom() - 1 - y), (r.right() - 1 - x, r.bottom() - 1 - y)] {
+            if p.0 < 0 || p.1 < 0 || p.0 >= s.w || p.1 >= s.h { continue }
+            let at = std.ffi.MutPtr.from_raw<u32>(s.at(p.0, p.1))
+            at.write(mix(mix(at.read(), border, outer), rgb, inner) | 0xff000000)
+        }
+    } }
+}
+
+/// A smooth outline of one pixel; what is inside stays.
+pub fn ring(s: Surface, r: kova.geom.Rect, radius: i32, rgb: u32) needs { W, std.Unsafe } {
+    let k = kova.geom.min(radius, kova.geom.min(r.w, r.h) / 2)
+    fill(s.dc, kova.geom.Rect.new(r.x + k, r.y, r.w - 2 * k, 1), rgb)
+    fill(s.dc, kova.geom.Rect.new(r.x + k, r.bottom() - 1, r.w - 2 * k, 1), rgb)
+    fill(s.dc, kova.geom.Rect.new(r.x, r.y + k, 1, r.h - 2 * k), rgb)
+    fill(s.dc, kova.geom.Rect.new(r.right() - 1, r.y + k, 1, r.h - 2 * k), rgb)
+    let _ = W.gdi_flush()
+    for y in 0..k { for x in 0..k {
+        let (dx, dy) = (k.to_f64() - x.to_f64() - 0.5, k.to_f64() - y.to_f64() - 0.5)
+        let d = k.to_f64() - (dx * dx + dy * dy).sqrt()
+        let n = part(d + 0.5) - part(d - 0.5)
+        if n == 0 { continue }
+        for p in [(r.x + x, r.y + y), (r.right() - 1 - x, r.y + y), (r.x + x, r.bottom() - 1 - y), (r.right() - 1 - x, r.bottom() - 1 - y)] {
+            if p.0 < 0 || p.1 < 0 || p.0 >= s.w || p.1 >= s.h { continue }
+            let at = std.ffi.MutPtr.from_raw<u32>(s.at(p.0, p.1))
+            at.write(mix(at.read(), rgb, n) | 0xff000000)
+        }
+    } }
+}
+
+/// The dashed capture frame; the icon font has none.
+pub const FRAME: u32 = 1
+/// A cloud with an arrow, put together from two glyphs.
+pub const CLOUD_UP: u32 = 2
+
+/// An icon from the system's icon font, centered in `r`, in the size of `f.icon`.
+pub fn icon(s: Surface, code: u32, r: kova.geom.Rect, f: Fonts, rgb: u32) needs { W, std.Unsafe } {
+    if code == FRAME {
+        let (n, t) = (f.px(21), kova.geom.max(f.px(2), 2))
+        let (x, y, arm, e) = (r.x + (r.w - n) / 2, r.y + (r.h - n) / 2, n * 3 / 10, n - t)
+        for (dx, dy, w, h) in [(0i32, 0i32, arm, t), (0, 0, t, arm), (n - arm, 0, arm, t), (e, 0, t, arm), (0, e, arm, t), (0, n - arm, t, arm), (n - arm, e, arm, t), (e, n - arm, t, arm)] { fill(s.dc, kova.geom.Rect.new(x + dx, y + dy, w, h), rgb) }
+        // Three dots per side, a little further in than the corners
+        let (dot, room) = (kova.geom.max(t - 1, 1), n - 2 * arm)
+        for i in 0..3i32 {
+            let k = arm + (2 * i + 1) * room / 6 - dot / 2
+            for (dx, dy) in [(k, 1i32), (k, n - 1 - dot), (1, k), (n - 1 - dot, k)] { fill(s.dc, kova.geom.Rect.new(x + dx, y + dy, dot, dot), rgb) }
+        }
+        return
+    }
+    if code == CLOUD_UP {
+        text(s.dc, "\u{E753}", r.offset(0, -f.px(1)), f.icon, rgb, CENTER)
+        // The arrow stands in the opening of the lower edge.
+        let (cx, top) = (r.x + r.w / 2, r.y + r.h / 2)
+        let under = s.pixel(r.x, r.y)
+        fill(s.dc, kova.geom.Rect.new(cx - f.px(4), top + f.px(3), f.px(8), f.px(6)), under)
+        text(s.dc, "\u{E74A}", kova.geom.Rect.new(cx - f.px(8), top - f.px(4), f.px(16), f.px(16)), f.tiny, rgb, CENTER)
+        return
+    }
+    let glyph: str = ""
+    std.text.push_scalar(mut glyph, code)
+    text(s.dc, glyph, r, f.icon, rgb, CENTER)
+}
+
+/// A GDI bitmap centered in `area`, scaled down when it is larger.
+pub fn bitmap(b: Surface, bmp: u64, area: kova.geom.Rect) needs { W } {
+    let head = BitmapHead { kind: 0, w: 0, h: 0, line: 0, planes: 0, bits: 0, pad: 0, at: 0 }
+    let _ = W.bitmap_head(bmp, 32, mut head)
+    let (w, h) = kova.pin.fit(kova.geom.max(head.w, 1), kova.geom.max(head.h, 1), area.w, area.h)
+    let mem = W.create_dc(0)
+    let old = W.select(mem, bmp)
+    let _ = W.stretch_mode(b.dc, 4)
+    let _ = W.stretch(b.dc, area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h, mem, 0, 0, head.w, head.h, SRCCOPY)
+    let _ = W.select(mem, old)
+    let _ = W.delete_dc(mem)
+}
+
+pub fn icon_at(s: Surface, icon: u64, x: i32, y: i32, n: i32) needs { W } { if icon != 0 { let _ = W.draw_icon(s.dc, x, y, icon, n, n, 0, 0, 3) } }
+
+/// Key caps for a combination such as `Ctrl+Shift+R`, right-aligned at `right`. Returns the left end.
+pub fn keys(s: Surface, combo: str, right: i32, middle: i32, f: Fonts, c: kova.theme.Palette) -> i32 needs { W, std.Unsafe } {
+    let names = combo.split("+")
+    let (x, h) = (right, f.px(24))
+    for i in 0..names.len() {
+        let name = kova.keycap(names[names.len() - 1 - i].clone())
+        let (w, _) = measure(s.dc, name, f.small, 0)
+        let wide = kova.geom.max(w + f.px(14), h)
+        x -= wide
+        let cap = kova.geom.Rect.new(x, middle - h / 2, wide, h)
+        round(s, cap, f.px(4), c.raised, c.stroke)
+        text(s.dc, name, cap, f.small, c.text, CENTER)
+        if i + 1 < names.len() {
+            x -= f.px(16)
+            text(s.dc, "+", kova.geom.Rect.new(x, middle - h / 2, f.px(16), h), f.small, c.secondary, CENTER)
+        }
+    }
+    x
+}
+
+priv fn part(v: f64) -> u32 { if v <= 0.0 { 0 } else if v >= 1.0 { 256 } else { (v * 256.0).to_u32() } }
+
+/// Blends `rgb` with weight `n`/256 over `r`, as far as `r` is on the surface. GDI must be flushed.
+pub fn tint(s: Surface, r: kova.geom.Rect, rgb: u32, n: u32) needs { std.Unsafe } {
+    let e = r.intersect(kova.geom.Rect.new(0, 0, s.w, s.h))
+    for y in e.y..e.bottom() { for x in e.x..e.right() {
+        let at = std.ffi.MutPtr.from_raw<u32>(s.at(x, y))
+        at.write(mix(at.read(), rgb, n) | 0xff000000)
+    } }
+}
+
+/// `a` with `n`/256 of `b`.
+pub fn mix(a: u32, b: u32, n: u32) -> u32 {
+    let one = (a & 0xff00ff) * (256 - n) + (b & 0xff00ff) * n
+    let two = (a >> 8 & 0xff) * (256 - n) + (b >> 8 & 0xff) * n
+    one >> 8 & 0xff00ff | two & 0xff00
+}
+
+/// Runs a WM_PAINT: `f` draws the whole client area into a buffer, which appears in one step.
+pub fn paint(h: u64, f: (u64, kova.geom.Rect) -> () from { f }) needs { W } { paint_on(h) { s, area => f(s.dc, area) } }
+
+/// The same with the whole surface, for shapes that blend.
+pub fn paint_on(h: u64, f: (Surface, kova.geom.Rect) -> () from { f }) needs { W } {
+    let zero = Edges { l: 0, t: 0, r: 0, b: 0 }
+    let ps = Paint { dc: 0, erase: 0, area: zero, restore: 0, inc: 0, r0: 0, r1: 0, r2: 0, r3: 0, pad: 0 }
+    let e = zero
+    let _ = W.client_rect(h, mut e)
+    let dc = W.begin_paint(h, mut ps)
+    let area = e.rect()
+    if !area.is_empty() && !ps.area.rect().is_empty() {
+        try {
+            let s = Surface.new(area.w, area.h)?
+            f(s, area)
+            let d = ps.area.rect()
+            let _ = W.blit(dc, d.x, d.y, d.w, d.h, s.dc, d.x, d.y, SRCCOPY)
+            s.free()
+        } catch { kova.Fault { .. } => {} }
+    }
+    let _ = W.end_paint(h, ps)
+}

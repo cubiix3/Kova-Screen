@@ -1,0 +1,61 @@
+namespace kova.vgy_tests
+
+priv fn text(status: u32, body: str) -> str needs { kova.win.W } {
+    try { kova.vgy.parse_reply(status, std.bytes.of_str(body))?.page } catch { kova.Fault { text } => text }
+}
+
+test "the body carries file and key, and names cannot break out" {
+    provide { kova.win.W } {
+    kova.use_language(.English)
+    let b = kova.vgy.body("XX", "a\"b\r\nc.png", [1u8, 2, 3], " key\r\n ")?
+    let want = "--XX\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a_bc.png\"\r\nContent-Type: image/png\r\n\r\n\u{1}\u{2}\u{3}\r\n--XX\r\nContent-Disposition: form-data; name=\"userkey\"\r\n\r\nkey\r\n--XX--\r\n"
+    assert std.slice.eq(b, std.bytes.of_str(want))
+    assert std.bytes.rfind(kova.vgy.body("XX", "a.gif", [1u8], "")?, std.bytes.of_str("userkey")) is .None
+    }
+}
+
+test "recordings are refused" {
+    provide { kova.win.W } {
+    kova.use_language(.English)
+    let r = try { kova.vgy.body("X", "a.mp4", [], "")?; "" } catch { kova.Fault { text } => text }
+    assert r == "vgy.me does not accept MP4 files."
+    assert kova.vgy.accepts("A.PNG") && !kova.vgy.accepts("x.mp4")
+    }
+}
+
+test "replies" {
+    provide { kova.win.W } {
+    kova.use_language(.English)
+    let l = kova.vgy.parse_reply(200, std.bytes.of_str("{\"error\":false,\"size\":1,\"url\":\"https://vgy.me/u/a\",\"image\":\"https://i.vgy.me/a.png\",\"delete\":\"https://vgy.me/delete/x\"}"))?
+    assert l.page == "https://vgy.me/u/a" && l.direct == "https://i.vgy.me/a.png" && l.delete == "https://vgy.me/delete/x"
+    assert text(200, "{\"error\":true,\"messages\":{\"file\":[\"too big\",\"bad\"]}}") == "vgy.me rejected the upload: too big; bad"
+    assert text(200, "{\"error\":true}") == "vgy.me rejected the upload without a reason."
+    assert text(200, "<html>") == "vgy.me sent an answer that makes no sense."
+    assert text(503, "<html>") == "vgy.me rejected the upload (HTTP 503)."
+    assert text(500, "{}") == "vgy.me returned HTTP 500."
+    assert text(200, "{\"url\":\"file:///c:/x.exe\"}") == "vgy.me reported success but returned no link."
+    }
+}
+
+test "only safe addresses are used" {
+    assert kova.vgy.endpoint_ok(kova.vgy.ENDPOINT) && kova.vgy.endpoint_ok("http://127.0.0.1:81/x")
+    assert !kova.vgy.endpoint_ok("http://vgy.me/upload") && !kova.vgy.endpoint_ok("http://127.0.0.1.evil.com/")
+    assert kova.vgy.delete_ok("https://vgy.me/delete/1") && !kova.vgy.delete_ok("https://vgy.me.evil.com/") && !kova.vgy.delete_ok("http://vgy.me/")
+}
+
+test "sizes" {
+    provide { kova.win.W } {
+    kova.use_language(.English)
+    assert kova.size_text(12) == "12 B" && kova.size_text(5000) == "4.8 KB" && kova.size_text(3_670_016) == "3.5 MB"
+    kova.use_language(.German)
+    assert kova.size_text(5000) == "4,8 KB"
+    }
+}
+
+test "addresses" {
+    let .Some(a) = kova.http.Address.parse(kova.vgy.ENDPOINT) else { assert false; return }
+    assert a.secure && a.host == "vgy.me" && a.port == 443 && a.path == "/upload"
+    let .Some(b) = kova.http.Address.parse("http://127.0.0.1:8123") else { assert false; return }
+    assert !b.secure && b.host == "127.0.0.1" && b.port == 8123 && b.path == "/"
+    for bad in ["ftp://x/", "https://vgy.me@evil.com/x", "https:///x", "https://a:99999/", "vgy.me"] { assert kova.http.Address.parse(bad) is .None }
+}

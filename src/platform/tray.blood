@@ -1,0 +1,43 @@
+/// Notification area icon and its menu.
+namespace kova.tray
+
+shareable extern service Tray { fn notify(what: u32, @ptr data: [u8]) -> i32 = "Shell_NotifyIconW"; }
+
+priv fn data(hwnd: u64, icon: u64, tip: str) -> Vec<u8> {
+    // NOTIFYICONDATAW, 976 bytes: size, window, id, flags (message, icon, tip), message, icon, tip[128].
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_le(976)
+    b.push_u32_le(0)
+    b.push_u64_le(hwnd)
+    b.push_u32_le(1)
+    b.push_u32_le(7)
+    b.push_u32_le(kova.msg.TRAY)
+    b.push_u32_le(0)
+    b.push_u64_le(icon)
+    let n: u64 = 0
+    for u in kova.win.wide(tip) { if n < 127 { b.push_u32_le(u.to_u32()); b.truncate(b.len() - 2); n += 1 } }
+    let v: Vec<u8> = []
+    v.push_bytes(b.view_of())
+    v.resize_u8(976, 0)
+    v
+}
+
+/// Adds the icon, or updates it when it is already there. Explorer may still be starting, so callers retry.
+pub fn put(hwnd: u64, icon: u64, tip: str) -> bool needs { Tray } {
+    let d = data(hwnd, icon, tip)
+    Tray.notify(1, d) != 0 || Tray.notify(0, d) != 0
+}
+pub fn remove(hwnd: u64) needs { Tray } { let _ = Tray.notify(2, data(hwnd, 0, "")) }
+
+/// Shows a popup at the pointer and returns the chosen number, or 0. An empty label is a separator.
+pub fn menu(hwnd: u64, items: [(u32, str)], at: Option<kova.geom.Point>, checked: u32) -> u32 needs { kova.win.W } {
+    let m = kova.win.W.create_menu()
+    for (id, label) in items { let _ = kova.win.W.append_menu(m, if label.is_empty() { 0x800 } else if id == checked && id != 0 { 8 } else { 0 }, id.to_u64(), kova.win.wide(label)) }
+    let p = at ?? kova.screen.cursor()
+    // Without a foreground window the menu would stay open after a click elsewhere.
+    let _ = kova.win.W.set_foreground(hwnd)
+    let got = kova.win.W.track_menu(m, 0x0182, p.x, p.y, hwnd, 0)
+    let _ = kova.win.W.post(hwnd, 0, 0, 0)
+    let _ = kova.win.W.destroy_menu(m)
+    got.to_u32()
+}

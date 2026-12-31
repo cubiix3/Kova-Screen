@@ -1,0 +1,152 @@
+/// H.264 in MP4 through the Media Foundation sink writer.
+namespace kova.mp4
+
+shareable extern service Mf {
+    fn encoders(@ptr category: [u8], flags: u32, input: u64, @ptr output: [u8], mut list: u64, mut n: u32) -> i32 = "MFTEnumEx";
+    fn free(p: u64) = "CoTaskMemFree";
+    fn startup(version: u32, flags: u32) -> i32 = "MFStartup";
+    fn attributes(mut out: u64, n: u32) -> i32 = "MFCreateAttributes";
+    fn media_type(mut out: u64) -> i32 = "MFCreateMediaType";
+    fn allocator(@ptr id: [u8], mut out: u64) -> i32 = "MFCreateVideoSampleAllocatorEx";
+    fn writer(@ptr url: [u16], stream: u64, attrs: u64, mut out: u64) -> i32 = "MFCreateSinkWriterFromURL";
+}
+
+/// Frames that may wait for the encoder. When all are in use the recorder skips a frame.
+priv const QUEUE: u64 = 6
+priv const THREADS: u64 = 4
+
+pub struct Writer { priv sink: u64, priv pool: u64, priv stream: u64, priv fps: u64, pub w: i32, pub h: i32, pub frames: u64 }
+
+priv const VIDEO: str = "73646976-0000-0010-8000-00aa00389b71"
+priv const H264: str = "34363248-0000-0010-8000-00aa00389b71"
+priv const RGB32: str = "00000016-0000-0010-8000-00aa00389b71"
+
+/// Whether a graphics card offers an H.264 encoder.
+pub fn has_hardware() -> bool needs { Mf, kova.win.Com, std.Unsafe } {
+    let kind = kova.win.guid(VIDEO)
+    kind.push_bytes(kova.win.guid(H264))
+    let (list, n) = (0u64, 0u32)
+    // MFT_ENUM_FLAG_HARDWARE and the usual order
+    if Mf.encoders(kova.win.guid("f79eac7d-e545-4387-bdee-d647d7bde42a"), 0x44, 0, kind, mut list, mut n) < 0 { return false }
+    for i in 0..n.to_u64() { let one = kova.win.peek(list + i * 8); kova.win.drop_com(mut one) }
+    if list != 0 { Mf.free(list) }
+    n > 0
+}
+
+/// `path` must be free or the caller's own empty file. `w` and `h` are even.
+pub fn Writer.open(path: str, w: i32, h: i32, fps: u32, bitrate: u32, hardware: bool) -> Writer needs { kova.win.W, Mf, kova.win.Com, std.Unsafe } fails { kova.Fault } {
+    // Never shut down again: repeated cycles leak worker handles on Windows 11.
+    if Mf.startup(0x20070, 1) < 0 { fail kova.Fault { text: kova.t("Media Foundation fehlt. Windows-N-Editionen brauchen das Media Feature Pack.", "Media Foundation is not available. Windows N editions need the Media Feature Pack.") } }
+    let v = Writer { sink: 0, pool: 0, stream: 0, fps: fps.to_u64(), w, h, frames: 0 }
+    try { v.start(path, bitrate, hardware)? } catch { kova.Fault { text } => { v.close(); fail kova.Fault { text } } }
+    v
+}
+
+priv fn Writer.start(mut v: Writer, path: str, bitrate: u32, hardware: bool) needs { Mf, kova.win.Com, std.Unsafe } fails { kova.Fault } {
+    let options: u64 = 0
+    let _ = Mf.attributes(mut options, 2)
+    if options == 0 { fail failed("no memory", 0) }
+    let _ = number(options, 21, "a634a91c-822b-41b9-a494-4de4643612b0", if hardware { 1 } else { 0 })
+    // `QUEUE` already limits what waits, and throttling would block the recorder inside a call.
+    let _ = number(options, 21, "08b845d8-2b74-4afe-9d53-be16d2d5ae4f", 1)
+    let made = Mf.writer(kova.win.wide(path), 0, options, mut v.sink)
+    kova.win.drop_com(mut options)
+    if made < 0 { fail failed("the file could not be created", made) }
+
+    let coded = v.kind(H264)?
+    let _ = number(coded, 21, "20332624-fb0d-4d9e-bd0d-cbf6786c102e", bitrate.to_u64())
+    let added = kova.win.Com.o3(kova.win.method(v.sink, 3), v.sink, coded, mut v.stream)
+    kova.win.drop_com(mut coded)
+    if added < 0 { fail failed("no H.264 encoder accepts this size", added) }
+
+    let raw = v.kind(RGB32)?
+    // One encoder thread per core costs hundreds of megabytes on large processors and gains nothing in real time.
+    let tuning: u64 = 0
+    let _ = Mf.attributes(mut tuning, 1)
+    if tuning != 0 { let _ = number(tuning, 21, "b0c8bf60-16f7-4951-a30b-1db1609293d6", THREADS) }
+    let accepted = kova.win.Com.c4(kova.win.method(v.sink, 4), v.sink, v.stream, raw, tuning)
+    kova.win.drop_com(mut tuning)
+    if accepted >= 0 && Mf.allocator(kova.win.guid("545b3a48-3283-4f62-866f-a62d8f598f9f"), mut v.pool) >= 0 {
+        if kova.win.Com.c3(kova.win.method(v.pool, 5), v.pool, QUEUE, raw) < 0 { kova.win.drop_com(mut v.pool) }
+    }
+    kova.win.drop_com(mut raw)
+    if accepted < 0 { fail failed("the encoder does not accept this size", accepted) }
+    if v.pool == 0 { fail failed("not enough memory for the frames", 0) }
+    let begun = kova.win.Com.c1(kova.win.method(v.sink, 5), v.sink)
+    if begun < 0 { fail failed("the encoder did not start", begun) }
+}
+
+priv fn failed(why: str, code: i32) -> kova.Fault {
+    kova.Fault { text: if code == 0 { "The MP4 encoder failed: $why." } else { "The MP4 encoder failed: $why (${std.text.fmt_hex_u64(code.to_u32().to_u64(), 8)})." } }
+}
+
+priv fn number(obj: u64, slot: u64, key: str, value: u64) -> i32 needs { kova.win.Com, std.Unsafe } { kova.win.Com.put(kova.win.method(obj, slot), obj, kova.win.guid(key), value) }
+
+priv fn Writer.kind(v: Writer, codec: str) -> u64 needs { Mf, kova.win.Com, std.Unsafe } fails { kova.Fault } {
+    let t: u64 = 0
+    if Mf.media_type(mut t) < 0 { fail failed("no memory", 0) }
+    let _ = kova.win.Com.put_id(kova.win.method(t, 24), t, kova.win.guid("48eba18e-f8c9-4687-bf11-0a74c9f96a8f"), kova.win.guid(VIDEO))
+    let _ = kova.win.Com.put_id(kova.win.method(t, 24), t, kova.win.guid("f7e34c9a-42e8-4714-b74b-cb29d72c35e5"), kova.win.guid(codec))
+    let _ = number(t, 21, "e2724bb8-e676-4806-b4b2-a8d6efb44ccd", 2)
+    let _ = number(t, 22, "1652c33d-d6b2-4012-b834-72030849a37d", v.w.to_u64() << 32 | v.h.to_u64())
+    let _ = number(t, 22, "c459a2e8-3d2c-4e44-b132-fee5156c7bb0", v.fps << 32 | 1)
+    let _ = number(t, 22, "c6376a1e-8d0a-4027-be45-6d9a0ad39bb6", 1 << 32 | 1)
+    if codec == H264 {
+        // Screen colors are converted with BT.709 in studio range; players need to know that.
+        for (key, value) in [("3e23d450-2c75-4d25-a00e-b91670d12327", 1u64), ("dbfbe4d7-0740-4ee0-8192-850ab0e21935", 2), ("5fb0fce9-be5c-4935-a811-ec838f8eed93", 5), ("c21b8ee5-b956-4071-8daf-325edf5cab11", 2)] {
+            let _ = number(t, 21, key, value)
+        }
+    }
+    t
+}
+
+/// Queues the picture as frame number `n`. `false` when the encoder is behind and the frame was skipped.
+pub fn Writer.push(mut v: Writer, p: kova.gpu.View, n: u64) -> bool needs { kova.win.W, kova.win.Com, std.Unsafe } fails { kova.Fault } {
+    let (sample, buffer) = (0u64, 0u64)
+    if kova.win.Com.o2(kova.win.method(v.pool, 6), v.pool, mut sample) < 0 { return false }
+    let _ = kova.win.Com.o3(kova.win.method(sample, 40), sample, 0, mut buffer)
+    let plane = if buffer == 0 { 0 } else { kova.win.query(buffer, "7dc9d5f9-9ed9-44ec-9bbf-0600bb589fbb") }
+    let rc: i32 = -1
+    if plane != 0 {
+        let (top, step) = (0u64, 0u64)
+        rc = kova.win.Com.oo(kova.win.method(plane, 3), plane, mut top, mut step)
+        if rc >= 0 {
+            v.fill(p, top, (step & 0xffffffff).to_u32().to_i32())
+            let _ = kova.win.Com.c1(kova.win.method(plane, 4), plane)
+            let _ = kova.win.Com.c2(kova.win.method(buffer, 6), buffer, v.w.to_u64() * v.h.to_u64() * 4)
+            let _ = kova.win.Com.c2(kova.win.method(sample, 36), sample, n * 10_000_000 / v.fps)
+            let _ = kova.win.Com.c2(kova.win.method(sample, 38), sample, (n + 1) * 10_000_000 / v.fps - n * 10_000_000 / v.fps)
+            rc = kova.win.Com.c3(kova.win.method(v.sink, 6), v.sink, v.stream, sample)
+        }
+    }
+    kova.win.drop_com(mut plane)
+    kova.win.drop_com(mut buffer)
+    kova.win.drop_com(mut sample)
+    if rc < 0 { fail failed("a frame could not be written", rc) }
+    v.frames += 1
+    true
+}
+
+/// `top` is the first visible row; the row step is negative for bottom-up frames.
+priv fn Writer.fill(v: Writer, p: kova.gpu.View, top: u64, step: i32) needs { kova.win.W } {
+    let have = kova.geom.min(p.w, v.w).to_u64() * 4
+    let line = v.w.to_u64() * 4
+    for y in 0..v.h {
+        let to = (top.to_i64() + y.to_i64() * step.to_i64()).to_u64()
+        let n = if y < p.h { have } else { 0 }
+        if n > 0 { let _ = kova.win.W.copy_raw(to, p.at + y.to_u64() * p.pitch, n) }
+        if n < line { let _ = kova.win.W.set_raw(to + n, 0, line - n) }
+    }
+}
+
+/// Completes the file. Without this call no player opens it.
+pub fn Writer.finish(mut v: Writer) needs { kova.win.Com, std.Unsafe } fails { kova.Fault } {
+    let rc = if v.frames == 0 { 0 } else { kova.win.Com.c1(kova.win.method(v.sink, 11), v.sink) }
+    v.close()
+    if rc < 0 { fail failed("the file could not be completed", rc) }
+}
+
+pub fn Writer.close(mut v: Writer) needs { kova.win.Com, std.Unsafe } {
+    kova.win.drop_com(mut v.sink)
+    kova.win.drop_com(mut v.pool)
+}

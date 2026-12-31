@@ -1,0 +1,46 @@
+namespace kova.settings_tests
+
+test "an empty object yields the defaults" {
+    let .Some(s) = kova.settings.Settings.parse("{}") else { assert false; return }
+    assert s == kova.settings.Settings.default()
+    assert !s.upload.enabled && s.hotkeys.region_screenshot == "PrintScreen"
+}
+
+test "a 0.1.4 file keeps every value and ignores retired keys" {
+    let old = "{\"general\":{\"launch_with_windows\":true,\"start_minimized\":false,\"notifications\":false,\"theme\":\"system\"},\"capture\":{\"format\":\"webp\",\"quality\":70,\"include_cursor\":true},\"recording\":{\"mp4_fps\":60,\"quality\":\"high\"},\"upload\":{\"enabled\":true,\"auto_upload_recordings\":true,\"url_kind\":\"page-url\"},\"storage\":{\"capture_dir\":\"D:\\\\Shots\",\"filename_template\":\"{year}\"},\"hotkeys\":{\"region_screenshot\":\"F9\"}}"
+    let .Some(s) = kova.settings.Settings.parse(old) else { assert false; return }
+    assert s.general.launch_with_windows && !s.general.start_minimized && s.general.theme == .System
+    assert s.capture.format == .Webp && s.capture.quality == 70 && s.capture.copy_to_clipboard
+    assert s.recording.mp4_fps == 60 && s.recording.quality == .High && s.upload.url_kind == .Page
+    assert s.storage.capture_dir == .Some("D:\\Shots") && s.hotkeys.region_screenshot == "F9"
+    assert s.hotkeys.record_gif == "Ctrl+Shift+G"
+}
+
+test "saving and loading round-trips" {
+    let s = kova.settings.Settings.default()
+    s.storage.capture_dir = .Some("C:\\Bilder\\Größe")
+    s.general.theme = .Light
+    s.hotkeys.stop_recording = ""
+    assert kova.settings.Settings.parse(s.to_text()) == .Some(s)
+}
+
+test "damaged files are reported instead of guessed" {
+    for bad in ["", "{", "[]", "{\"capture\":{\"quality\":\"x\"}}", "\u{0}\u{0}\u{0}"] {
+        assert kova.settings.Settings.parse(bad) is .None
+    }
+}
+
+test "out of range values are clamped" {
+    let text = "{\"capture\":{\"quality\":0,\"delay_ms\":99999},\"recording\":{\"mp4_fps\":24,\"gif_fps\":12,\"max_duration_secs\":999999,\"gif_max_size_mb\":0,\"countdown_secs\":60},\"storage\":{\"filename_template\":\"  \"}}"
+    let .Some(s) = kova.settings.Settings.parse(text) else { assert false; return }
+    assert s.capture.quality == 1 && s.capture.delay_ms == 10_000
+    assert s.recording.mp4_fps == 30 && s.recording.gif_fps == 10 && s.recording.max_duration_secs == 21_600
+    assert s.recording.gif_max_size_mb == 1 && s.recording.countdown_secs == 10
+    assert s.storage.filename_template == "KovaScreen_{date}_{time}"
+}
+
+test "bitrate follows the area and stays in range" {
+    assert kova.settings.bitrate(1920, 1080, 30, .Medium) == 6_220_800
+    assert kova.settings.bitrate(64, 64, 30, .Low) == 500_000
+    assert kova.settings.bitrate(7680, 4320, 60, .High) == 80_000_000
+}

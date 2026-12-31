@@ -1,0 +1,74 @@
+namespace kova.machine_tests
+
+/// The machine together with the recorder thread it drives. The thread may end at any moment,
+/// also between a stop request and its delivery.
+@derive(Copy, Eq, Show, Hash) pub struct World { phase: kova.machine.Phase, worker: bool, stop_sent: bool, ended_pending: bool }
+@derive(Copy, Eq, Show) pub enum Act { Send { e: kova.machine.Event }, WorkerExits, DeliverEnded }
+pub struct Machine { drop_ended: bool = false }
+
+priv fn events() -> Vec<kova.machine.Event> {
+    [.Pick, .PickedStill, .PickedRecording { countdown: true }, .PickedRecording { countdown: false }, .CountdownDone, .Cancel, .TogglePause, .Stop]
+}
+
+impl verify.Named<Act> for Machine {
+    fn action_name(_m: Machine, a: Act) -> str { "$a" }
+}
+
+impl verify.Model<World, Act> for Machine {
+    fn init(_m: Machine, mut out: Vec<World>) { out.push(World { phase: .Idle, worker: false, stop_sent: false, ended_pending: false }) }
+    fn actions(_m: Machine, s: World, mut out: Vec<Act>) {
+        for e in events() { if kova.machine.step(s.phase, e) is .Some(_) { out.push(.Send { e }) } }
+        if s.worker { out.push(.WorkerExits) }
+        if s.ended_pending { out.push(.DeliverEnded) }
+    }
+    fn step(m: Machine, s: World, a: Act) -> Option<World> {
+        match a {
+            .Send { e } => {
+                let .Some((phase, effect)) = kova.machine.step(s.phase, e) else { return .None }
+                let next = World { phase, ..s }
+                if effect == .StartRecorder { next.worker = true; next.stop_sent = false }
+                if effect == .StopRecorder { next.stop_sent = true }
+                .Some(next)
+            },
+            .WorkerExits => if s.worker { .Some(World { worker: false, ended_pending: true, ..s }) } else { .None },
+            .DeliverEnded => {
+                if !s.ended_pending { return .None }
+                if m.drop_ended { return .Some(World { ended_pending: false, ..s }) }
+                let .Some((phase, _)) = kova.machine.step(s.phase, .Ended) else { return .None }
+                .Some(World { phase, worker: s.worker, stop_sent: false, ended_pending: false })
+            },
+        }
+    }
+    fn check(_m: Machine, s: World, mut broken: Vec<verify.FailureId>) {
+        let expected = s.phase is .Recording | .Paused | .Finalizing
+        if (s.worker || s.ended_pending) != expected { broken.push(verify.FailureId.invariant("worker", .Custom("a recorder thread exists exactly while recording"))) }
+        if s.phase == .Finalizing && !s.stop_sent { broken.push(verify.FailureId.invariant("stop", .Custom("finalizing without a stop request"))) }
+    }
+}
+
+test "every reachable state keeps recorder thread and phase in step, without deadlock" {
+    let sp = verify.spec<Machine, World, Act>(Machine {})
+    let r = sp.try_explore(.{ name: "recording", deadlock: true })
+    r.verdict.assert_proved()
+    let mutant = verify.spec<Machine, World, Act>(Machine { drop_ended: true }).try_explore(.{ name: "recording", deadlock: true })
+    mutant.verdict.assert_violated()
+}
+
+test "invalid transitions are refused" {
+    assert kova.machine.step(.Idle, .Stop) is .None
+    assert kova.machine.step(.Idle, .TogglePause) is .None
+    assert kova.machine.step(.Selecting, .Pick) is .None
+    assert kova.machine.step(.Recording, .Pick) is .None
+    assert kova.machine.step(.Finalizing, .Stop) is .None
+    assert kova.machine.step(.Finalizing, .TogglePause) is .None
+    assert kova.machine.step(.Countdown, .Ended) is .None
+}
+
+test "the full path returns to idle" {
+    let p: kova.machine.Phase = .Idle
+    for e in [kova.machine.Event.Pick, .PickedRecording { countdown: true }, .CountdownDone, .TogglePause, .TogglePause, .Stop, .Ended] {
+        let .Some((next, _)) = kova.machine.step(p, e) else { assert false; return }
+        p = next
+    }
+    assert p == .Idle
+}

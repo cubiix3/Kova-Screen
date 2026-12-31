@@ -1,0 +1,162 @@
+/// The capture history in `history.db`, the format Kova Screen 0.1 wrote. Uses the SQLite that ships with Windows.
+/// Every worker opens its own connection; SQLite serialises the writes.
+namespace kova.history
+
+pub const MAX_ROWS: i64 = 100_000
+
+@derive(Copy, Eq, Show) pub enum Kind { Image, Gif, Video }
+@derive(Copy, Eq, Show) pub enum Sent { No, Running, Done, Failed }
+
+pub struct Entry {
+    pub id: i64, pub path: str, pub name: str, pub kind: Kind, pub created: i64, pub size: u64, pub w: u32, pub h: u32,
+    pub sent: Sent, pub page: str, pub direct: str, pub delete: str,
+}
+
+enum Val { Int { v: i64 }, Text { v: str }, Null }
+
+shareable extern service Sql {
+    fn open(@ptr name: [u8], mut db: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2";
+    fn close(db: u64) -> i32 = "sqlite3_close_v2";
+    fn timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout";
+    fn prepare(db: u64, @ptr sql: [u8], n: i32, mut stmt: u64, tail: u64) -> i32 = "sqlite3_prepare_v2";
+    fn step(stmt: u64) -> i32 = "sqlite3_step";
+    fn finalize(stmt: u64) -> i32 = "sqlite3_finalize";
+    fn bind_int(stmt: u64, i: i32, v: i64) -> i32 = "sqlite3_bind_int64";
+    /// The destructor value -1 makes SQLite copy the text.
+    fn bind_text(stmt: u64, i: i32, @ptr s: [u8], n: i32, free: i64) -> i32 = "sqlite3_bind_text";
+    fn col_int(stmt: u64, i: i32) -> i64 = "sqlite3_column_int64";
+    fn col_text(stmt: u64, i: i32) -> u64 = "sqlite3_column_text";
+    fn col_len(stmt: u64, i: i32) -> i32 = "sqlite3_column_bytes";
+    fn last_id(db: u64) -> i64 = "sqlite3_last_insert_rowid";
+    fn changes(db: u64) -> i32 = "sqlite3_changes";
+}
+
+pub linear struct Db { priv h: u64 }
+
+pub fn Db.open(path: str) -> Db needs { kova.win.W, Sql } fails { kova.Fault } {
+    let h: u64 = 0
+    // Read, write, create, own mutex.
+    let rc = Sql.open(std.bytes.of_str("$path\u{0}"), mut h, 0x10006, 0)
+    let db = Db { h }
+    if rc != 0 { db.close(); fail kova.Fault { text: kova.t("Der Verlauf konnte nicht geöffnet werden (SQLite $rc).", "The capture history could not be opened (SQLite $rc).") } }
+    let _ = Sql.timeout(h, 2000)
+    try {
+        db.exec("PRAGMA journal_mode=WAL", [])?
+        db.exec("PRAGMA synchronous=NORMAL", [])?
+        db.exec("CREATE TABLE IF NOT EXISTS captures (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL, file_name TEXT NOT NULL, kind TEXT NOT NULL, created_at INTEGER NOT NULL, size_bytes INTEGER NOT NULL DEFAULT 0, width INTEGER NOT NULL DEFAULT 0, height INTEGER NOT NULL DEFAULT 0, upload_state TEXT NOT NULL DEFAULT 'none', page_url TEXT, direct_url TEXT, delete_url TEXT)", [])?
+        db.exec("CREATE INDEX IF NOT EXISTS captures_created_at ON captures (created_at DESC)", [])?
+    } catch { kova.Fault { text } => { db.close(); fail kova.Fault { text } } }
+    db
+}
+
+pub fn Db.close(move db: Db) needs { Sql } { let Db { h } = move db; let _ = Sql.close(h) }
+
+priv fn Db.start(db: Db, sql: str, args: [Val]) -> u64 needs { kova.win.W, Sql } fails { kova.Fault } {
+    let stmt: u64 = 0
+    let bytes = std.bytes.of_str(sql)
+    let rc = Sql.prepare(db.h, bytes, bytes.len().to_i32(), mut stmt, 0)
+    if rc != 0 { fail kova.Fault { text: kova.t("Der Verlauf konnte nicht gelesen werden (SQLite $rc).", "The capture history could not be read (SQLite $rc).") } }
+    for i in 0..args.len() {
+        let at = i.to_i32() + 1
+        match args[i] {
+            .Int { v } => { let _ = Sql.bind_int(stmt, at, v) },
+            .Text { v } => { let b = std.bytes.of_str(v); let _ = Sql.bind_text(stmt, at, b, b.len().to_i32(), -1) },
+            .Null => {},
+        }
+    }
+    stmt
+}
+
+/// Runs a statement and returns how many rows it changed.
+priv fn Db.exec(db: Db, sql: str, args: [Val]) -> u32 needs { kova.win.W, Sql } fails { kova.Fault } {
+    let stmt = db.start(sql, args)?
+    let rc = Sql.step(stmt)
+    let _ = Sql.finalize(stmt)
+    if rc != 100 && rc != 101 { fail kova.Fault { text: kova.t("Der Verlauf konnte nicht geändert werden (SQLite $rc).", "The capture history could not be updated (SQLite $rc).") } }
+    Sql.changes(db.h).to_u32()
+}
+
+/// Uploads that were running when the app ended can never finish.
+pub fn Db.recover(db: Db) needs { kova.win.W, Sql } fails { kova.Fault } {
+    let _ = db.exec("UPDATE captures SET upload_state='failed' WHERE upload_state='uploading'", [])?
+}
+
+pub fn Db.insert(db: Db, path: str, kind: Kind, size: u64, w: u32, h: u32) -> i64 needs { kova.win.W, Sql } fails { kova.Fault } {
+    let word = match kind { .Image => "screenshot", .Gif => "gif", .Video => "video" }
+    let _ = db.exec("INSERT INTO captures (path, file_name, kind, created_at, size_bytes, width, height, upload_state) VALUES (?1, ?2, ?3, CAST(strftime('%s','now') AS INTEGER), ?4, ?5, ?6, 'none')",
+        [Val.Text { v: path.clone() }, .Text { v: file_name(path) }, .Text { v: word }, .Int { v: size.to_i64() }, .Int { v: w.to_i64() }, .Int { v: h.to_i64() }])?
+    Sql.last_id(db.h)
+}
+
+/// Keeps the newest `limit` rows. Uploaded rows stay, because they hold the only deletion link.
+pub fn Db.prune(db: Db, limit: u32) needs { kova.win.W, Sql } fails { kova.Fault } {
+    if limit == 0 { return }
+    let _ = db.exec("DELETE FROM captures WHERE upload_state NOT IN ('uploading','uploaded') AND id NOT IN (SELECT id FROM captures WHERE upload_state NOT IN ('uploading','uploaded') ORDER BY created_at DESC, id DESC LIMIT ?1)", [Val.Int { v: limit.to_i64() }])?
+}
+
+pub fn Db.mark(db: Db, id: i64, s: Sent) needs { kova.win.W, Sql } fails { kova.Fault } {
+    let word = match s { .No => "none", .Running => "uploading", .Done => "uploaded", .Failed => "failed" }
+    let _ = db.exec("UPDATE captures SET upload_state=?1 WHERE id=?2", [Val.Text { v: word }, .Int { v: id }])?
+}
+
+pub fn Db.uploaded(db: Db, id: i64, l: kova.vgy.Links) needs { kova.win.W, Sql } fails { kova.Fault } {
+    let _ = db.exec("UPDATE captures SET upload_state='uploaded', page_url=?1, direct_url=?2, delete_url=?3 WHERE id=?4",
+        [Val.Text { v: l.page.clone() }, .Text { v: l.direct.clone() }, if l.delete.is_empty() { .Null } else { .Text { v: l.delete.clone() } }, .Int { v: id }])?
+}
+
+pub fn Db.clear_upload(db: Db, id: i64) needs { kova.win.W, Sql } fails { kova.Fault } {
+    let _ = db.exec("UPDATE captures SET upload_state='none', page_url=NULL, direct_url=NULL, delete_url=NULL WHERE id=?1", [Val.Int { v: id }])?
+}
+
+pub fn Db.remove(db: Db, id: i64) needs { kova.win.W, Sql } fails { kova.Fault } {
+    let _ = db.exec("DELETE FROM captures WHERE id=?1", [Val.Int { v: id }])?
+}
+
+pub fn Db.rename(db: Db, id: i64, path: str) needs { kova.win.W, Sql } fails { kova.Fault } {
+    let _ = db.exec("UPDATE captures SET path=?1, file_name=?2 WHERE id=?3", [Val.Text { v: path.clone() }, .Text { v: file_name(path) }, .Int { v: id }])?
+}
+
+pub fn Db.recent(db: Db, limit: i64) -> Vec<Entry> needs { Sql, kova.win.W } fails { kova.Fault } {
+    let stmt = db.start("SELECT id, path, file_name, kind, created_at, size_bytes, width, height, upload_state, page_url, direct_url, delete_url FROM captures ORDER BY created_at DESC, id DESC LIMIT ?1", [Val.Int { v: limit }])?
+    let out: Vec<Entry> = []
+    while Sql.step(stmt) == 100 {
+        let kind = column(stmt, 3)
+        let sent = column(stmt, 8)
+        out.push(Entry {
+            id: Sql.col_int(stmt, 0), path: column(stmt, 1), name: column(stmt, 2),
+            kind: if kind == "gif" { .Gif } else if kind == "video" { .Video } else { .Image },
+            created: Sql.col_int(stmt, 4), size: std.num.max(Sql.col_int(stmt, 5), 0).to_u64(), w: Sql.col_int(stmt, 6).to_u32(), h: Sql.col_int(stmt, 7).to_u32(),
+            sent: if sent == "uploading" { .Running } else if sent == "uploaded" { .Done } else if sent == "failed" { .Failed } else { .No },
+            page: column(stmt, 9), direct: column(stmt, 10), delete: column(stmt, 11),
+        })
+    }
+    let _ = Sql.finalize(stmt)
+    out
+}
+
+priv fn column(stmt: u64, i: i32) -> str needs { Sql, kova.win.W } {
+    let p = Sql.col_text(stmt, i)
+    let n = Sql.col_len(stmt, i)
+    if p == 0 || n <= 0 { return "" }
+    let buf: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    let _ = kova.win.W.copy_bytes_out(mut buf, p, n.to_u64())
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    text.push_bytes(buf)
+    std.bytes.Bytes.into_str_lossy(move text)
+}
+
+/// Forgets rows whose file is gone and returns how many. Uploaded rows stay.
+pub fn Db.forget_missing(db: Db) -> u32 needs { Sql, kova.win.W, std.sys.Fs } fails { kova.Fault } {
+    let n: u32 = 0
+    for e in db.recent(-1)? {
+        if e.sent is .Running | .Done || (std.sys.Fs.exists(e.path) ?? true) { continue }
+        n += db.exec("DELETE FROM captures WHERE id=?1 AND upload_state NOT IN ('uploading','uploaded')", [Val.Int { v: e.id }])?
+    }
+    n
+}
+
+pub fn file_name(path: str) -> str {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != 92 && path.byte(at - 1) != 47 { at -= 1 }
+    path[at..path.len()].clone()
+}

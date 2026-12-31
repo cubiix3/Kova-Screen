@@ -1,0 +1,279 @@
+/// Buttons, switches and fields. They are standard Windows controls with their own look, so keyboard and
+/// screen readers work. The window text is the accessible name: "Label: value" where a control has a value.
+namespace kova.ui
+
+pub const BUTTON: u32 = 0
+pub const PRIMARY: u32 = 1
+pub const NAV: u32 = 2
+pub const TOGGLE: u32 = 3
+pub const SELECT: u32 = 4
+pub const HOTKEY: u32 = 5
+pub const EDIT: u32 = 6
+/// The number of the key field.
+pub const SECRET: u32 = 31
+pub const LINK: u32 = 7
+/// Shows only its icon; the text is the accessible name and the tooltip.
+pub const ICON: u32 = 8
+/// The left and right half of a two-way choice; `on` marks the chosen one.
+pub const HALF: u32 = 9
+
+/// Sent to the parent window: `wParam` is the control id the pointer rests on, or 0 when it left. The parent shows the tooltip.
+pub const TIP: u32 = 0x0451
+
+/// Shared by all controls of one window. It lives in its own memory block, so a control can draw
+/// itself while the window state is in use.
+@repr(C) @derive(Copy) pub struct Style {
+    pub look: kova.theme.Palette, pub fonts: kova.win.Fonts, pub edit_brush: u64, pub back: u32, pub animate: bool,
+    /// The hotkey field that waits for a key.
+    pub typing: u64, pub tip: u64,
+}
+/// Per control: `heat` runs from 0 to 256 while the pointer is over it, `knob` while a switch moves.
+@repr(C) @derive(Copy) struct Part { style: u64, base: u64, icon: u32, kind: u32, heat: i32, knob: i32, hot: bool, on: bool, running: bool, back: u32 }
+
+@repr(C) @derive(Copy) pub struct TrackMouse { pub size: u32, pub flags: u32, pub hwnd: u64, pub hover: u32, pub pad: u32 = 0 }
+
+shareable extern service Ctl {
+    fn call(f: u64, h: u64, m: u32, wp: u64, lp: i64) -> i64 = "CallWindowProcW";
+    fn track_leave(e: TrackMouse) -> i32 = "TrackMouseEvent";
+    @c_symbol("kova_control_proc") fn proc() -> std.ffi.CFn<u64>;
+}
+
+pub fn style(look: kova.theme.Palette, dpi: u32, animate: bool) -> u64 needs { kova.win.W, std.Unsafe } {
+    let p = kova.win.block(512)
+    set(p, Style { look, fonts: kova.win.Fonts.new(dpi), edit_brush: kova.win.W.create_brush(kova.win.color(look.raised)), back: look.canvas, animate, typing: 0, tip: 0 })
+    p
+}
+pub fn get(style: u64) -> Style needs { std.Unsafe } { std.ffi.Ptr.from_raw<Style>(style).read() }
+pub fn set(style: u64, s: Style) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<Style>(style).write(s) }
+pub fn drop_style(style: u64) needs { kova.win.W, std.Unsafe } {
+    let s = get(style)
+    s.fonts.free()
+    let _ = kova.win.W.delete_object(s.edit_brush)
+    if s.tip != 0 { let _ = kova.win.W.destroy_window(s.tip) }
+    kova.win.release(style)
+}
+/// New colors. The controls and fonts stay as they are.
+pub fn recolor(style: u64, look: kova.theme.Palette, animate: bool) needs { kova.win.W, std.Unsafe } {
+    let s = get(style)
+    let _ = kova.win.W.delete_object(s.edit_brush)
+    set(style, Style { look, back: look.canvas, animate, edit_brush: kova.win.W.create_brush(kova.win.color(look.raised)), ..s })
+}
+/// New font sizes. Edit fields must be created again afterwards, because they hold the old font.
+pub fn resize(style: u64, dpi: u32) needs { kova.win.W, std.Unsafe } {
+    let s = get(style)
+    s.fonts.free()
+    set(style, Style { fonts: kova.win.Fonts.new(dpi), ..s })
+}
+
+/// Control ids carry the kind, so drawing needs no lookup.
+pub fn id(kind: u32, n: u32) -> u32 { kind << 12 | n }
+
+pub fn add(parent: u64, style: u64, kind: u32, n: u32, icon: u32, text: str, on: bool, r: kova.geom.Rect) -> u64 needs { kova.win.W, Ctl, std.Unsafe } {
+    let edit = kind == EDIT
+    let h = kova.win.W.create_window(0, kova.win.wide(if edit { "EDIT" } else { "BUTTON" }), kova.win.wide(text), if edit { 0x50010080 } else { 0x5001400B }, r.x, r.y, r.w, r.h, parent, id(kind, n).to_u64(), kova.win.W.get_module(0), 0)
+    if h == 0 { return 0 }
+    let s = get(style)
+    let _ = kova.win.W.send(h, 0x30, s.fonts.body, 0)
+    let p = kova.win.block(64)
+    std.ffi.MutPtr.from_raw<Part>(p).write(Part { style, base: kova.win.W.get_long(h, -4), icon, kind, heat: 0, knob: if on { 256 } else { 0 }, hot: false, on, running: false, back: s.back })
+    let _ = kova.win.W.set_long(h, -21, p)
+    let _ = kova.win.W.set_long(h, -4, Ctl.proc().raw())
+    h
+}
+
+pub fn child(parent: u64, id: u32) -> u64 needs { kova.win.W } { kova.win.W.dlg_item(parent, id.to_i32()) }
+pub fn place(h: u64, r: kova.geom.Rect) needs { kova.win.W } { let _ = kova.win.W.set_pos(h, 0, r.x, r.y, r.w, r.h, 0x14) }
+
+/// Switches a toggle, a navigation entry or a half on or off. Only this control is drawn again.
+pub fn set_on(h: u64, on: bool) needs { kova.win.W, std.Unsafe } {
+    let at = kova.win.W.get_long(h, -21)
+    if at == 0 { return }
+    let p = part(at)
+    if p.on == on { return }
+    p.on = on
+    keep(at, p)
+    animate(h, at)
+}
+pub fn set_icon(h: u64, icon: u32) needs { kova.win.W, std.Unsafe } { let at = kova.win.W.get_long(h, -21); if at != 0 { keep(at, Part { icon, ..part(at) }); let _ = kova.win.W.invalidate_all(h, 0, 0) } }
+
+priv fn part(at: u64) -> Part needs { std.Unsafe } { std.ffi.Ptr.from_raw<Part>(at).read() }
+priv fn keep(at: u64, p: Part) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<Part>(at).write(p) }
+
+/// Moves `v` towards `to`; a step of 256 arrives at once.
+priv fn towards(v: i32, to: i32, step: i32) -> i32 { if v < to { kova.geom.min(v + step, to) } else { kova.geom.max(v - step, to) } }
+
+/// Starts the change to the wanted look. The timer runs only until it is reached.
+priv fn animate(h: u64, at: u64) needs { kova.win.W, std.Unsafe } {
+    let p = part(at)
+    if get(p.style).animate && kova.win.W.is_visible(h) != 0 {
+        if !p.running { keep(at, Part { running: true, ..p }); let _ = kova.win.W.set_timer(h, 1, 15, 0) }
+    } else { keep(at, Part { heat: if p.hot { 256 } else { 0 }, knob: if p.on { 256 } else { 0 }, ..p }) }
+    let _ = kova.win.W.invalidate_all(h, 0, 0)
+}
+
+@c_fn("kova_control_proc")
+pub fn proc(h: u64, m: u32, wp: u64, lp: i64) -> i64 {
+    provide { kova.win.W, Ctl } { provide { std.Unsafe } {
+        let at = kova.win.W.get_long(h, -21)
+        let p = part(at)
+        if p.kind == EDIT && m != kova.win.WM_NCDESTROY {
+            let r = Ctl.call(p.base, h, m, wp, lp)
+            // `on` gives an empty field a hint: a saved key or, in the history, the search.
+            if m == kova.win.WM_PAINT && p.on && kova.win.W.text_length(h) == 0 && kova.win.W.get_focus() != h {
+                let s = get(p.style)
+                let dc = kova.win.W.get_dc(h)
+                kova.win.text(dc, if kova.win.W.get_long(h, -12) & 0xfff == SECRET.to_u64() { kova.t("Gespeichert", "Saved") } else { kova.t("Suchen", "Search") }, kova.win.client(h), s.fonts.body, s.look.secondary, kova.win.LEFT)
+                let _ = kova.win.W.release_dc(h, dc)
+            }
+            if m == kova.win.WM_SETFOCUS || m == kova.win.WM_KILLFOCUS { let _ = kova.win.W.invalidate_all(h, 0, 1) }
+            return r
+        }
+        match m {
+            kova.win.WM_MOUSEMOVE => { if !p.hot {
+                keep(at, Part { hot: true, ..p })
+                let _ = Ctl.track_leave(TrackMouse { size: 24, flags: 2, hwnd: h, hover: 0 })
+                let _ = kova.win.W.set_timer(h, 2, 600, 0)
+                animate(h, at)
+            } },
+            kova.win.WM_MOUSELEAVE | kova.win.WM_LBUTTONDOWN | kova.win.WM_CANCELMODE => {
+                if m == kova.win.WM_MOUSELEAVE && p.hot { keep(at, Part { hot: false, ..p }); animate(h, at) }
+                let _ = kova.win.W.kill_timer(h, 2)
+                let _ = kova.win.W.send(kova.win.W.get_parent(h), TIP, 0, 0)
+            },
+            kova.win.WM_TIMER => {
+                if wp == 2 {
+                    let _ = kova.win.W.kill_timer(h, 2)
+                    let _ = kova.win.W.send(kova.win.W.get_parent(h), TIP, kova.win.W.get_long(h, -12), 0)
+                    return 0
+                }
+                if wp == 1 {
+                    let (heat, knob) = (if p.hot { 256i32 } else { 0 }, if p.on { 256i32 } else { 0 })
+                    let next = Part { heat: towards(p.heat, heat, 52), knob: towards(p.knob, knob, 34), ..p }
+                    next.running = next.heat != heat || next.knob != knob
+                    if !next.running { let _ = kova.win.W.kill_timer(h, 1) }
+                    keep(at, next)
+                    let _ = kova.win.W.invalidate_all(h, 0, 0)
+                    return 0
+                }
+            },
+            kova.win.WM_ERASEBKGND => return 1,
+            // A second quick click is a click, not a double click.
+            kova.win.WM_LBUTTONDBLCLK => return Ctl.call(p.base, h, kova.win.WM_LBUTTONDOWN, wp, lp),
+            kova.win.WM_NCDESTROY => {
+                let _ = kova.win.W.set_long(h, -4, p.base)
+                let _ = kova.win.W.set_long(h, -21, 0)
+                kova.win.release(at)
+            },
+            _ => {},
+        }
+        Ctl.call(p.base, h, m, wp, lp)
+    } }
+}
+
+@repr(C) @derive(Copy) pub struct DrawItem { pub kind: u32, pub id: u32, pub item: u32, pub action: u32, pub state: u32, pub pad: u32, pub hwnd: u64, pub dc: u64, pub area: kova.win.Edges, pub data: u64 }
+
+pub fn item(lp: i64) -> DrawItem needs { std.Unsafe } { std.ffi.Ptr.from_raw<DrawItem>(lp.to_u64()).read() }
+
+/// Handles WM_DRAWITEM for buttons.
+pub fn draw(d: DrawItem) needs { kova.win.W, std.Unsafe } {
+    let at = kova.win.W.get_long(d.hwnd, -21)
+    if at == 0 { return }
+    let p = part(at)
+    let s = get(p.style)
+    let (c, f) = (s.look, s.fonts)
+    let area = d.area.rect()
+    let (down, off, focus) = (d.state & 1 != 0, d.state & 4 != 0, d.state & 0x210 == 0x10)
+    let b = kova.win.Surface.new(area.w, area.h) catch { kova.Fault { .. } => return }
+    let all = kova.geom.Rect.new(0, 0, area.w, area.h)
+    let back = if p.kind == NAV { c.side } else { p.back }
+    kova.win.fill(b.dc, all, back)
+    let name = kova.win.text_of(d.hwnd)
+    let ink = if off { c.disabled } else { c.text }
+    let heat = if off { 0u32 } else { p.heat.to_u32() }
+    let radius = f.px(6)
+    match p.kind {
+        NAV => {
+            let left = f.px(11)
+            let row = kova.geom.Rect.new(left, 0, area.w - left, area.h)
+            kova.win.fill(b.dc, row, if p.on { c.selected } else if down { c.pressed } else { kova.win.mix(back, c.hover, heat) })
+            if p.on { kova.win.round(b, kova.geom.Rect.new(left, 0, f.px(3), area.h), f.px(1), c.indicator, c.indicator) }
+            kova.win.icon(b, p.icon, kova.geom.Rect.new(f.px(29), 0, f.px(22), area.h), f, if p.on { c.indicator } else { c.text })
+            kova.win.text(b.dc, name, kova.geom.Rect.new(f.px(70), 0, area.w - f.px(74), area.h), f.body, c.text, kova.win.LEFT)
+            if focus { kova.win.frame(b.dc, row.inflate(-1), f.px(1), c.indicator) }
+        },
+        TOGGLE => {
+            let (w, h) = (f.px(44), f.px(22))
+            let track = kova.geom.Rect.new(area.w - w, (area.h - h) / 2, w, h)
+            let part = p.knob.to_u32()
+            let dead = kova.win.mix(back, c.stroke, 160)
+            let base = kova.win.mix(kova.win.mix(c.switch_off, c.text, heat / 12), c.accent, part)
+            let line = kova.win.mix(c.switch_line, c.accent, part)
+            kova.win.round(b, track, h / 2, if off { if p.on { kova.win.mix(back, c.accent, 110) } else { dead } } else { base }, if off { dead } else { line })
+            let k = f.px(17)
+            let gap = (h - k) / 2 + 1
+            let x = track.x + gap + (w - k - 2 * gap) * p.knob / 256
+            let ball = if off { kova.win.mix(back, c.knob_off, 150) } else { kova.win.mix(c.knob_off, c.on_accent, part) }
+            kova.win.round(b, kova.geom.Rect.new(x, track.y + (h - k) / 2, k, k), k / 2, ball, ball)
+            if focus { kova.win.ring(b, all, h / 2 + f.px(2), c.indicator) }
+        },
+        LINK => {
+            kova.win.text(b.dc, name, all, f.body, if off { c.disabled } else { kova.win.mix(if c.dark { c.indicator } else { c.accent }, c.text, heat / 3) }, kova.win.RIGHT)
+            if focus { kova.win.ring(b, all, radius, c.indicator) }
+        },
+        ICON | HALF => {
+            let fill = if p.on { c.selected } else if down { c.pressed } else { kova.win.mix(back, c.hover, heat) }
+            kova.win.round(b, all, radius, fill, fill)
+            if focus { kova.win.ring(b, all, radius, c.indicator) }
+            kova.win.icon(b, p.icon, all, kova.win.Fonts { icon: f.glyph, ..f }, if off { c.disabled } else if p.on { c.indicator } else { kova.win.mix(c.secondary, c.text, heat) })
+        },
+        HOTKEY => {
+            let typing = s.typing == d.hwnd
+            let fill = if typing { c.raised } else if down { c.pressed } else { kova.win.mix(back, c.hover, heat) }
+            kova.win.round(b, all, radius, fill, if typing || focus { c.indicator } else { fill })
+            let value = after_colon(name)
+            if typing || value.is_empty() {
+                kova.win.text(b.dc, if typing { p_typing(name) } else { "–" }, kova.geom.Rect.new(f.px(8), 0, area.w - f.px(16), area.h), f.small, c.secondary, kova.win.RIGHT)
+            } else { let _ = kova.win.keys(b, value, area.w - f.px(8), area.h / 2, f, c) }
+        },
+        _ => {
+            let primary = p.kind == PRIMARY && !off
+            let rest = if p.kind == SELECT { c.raised } else { c.button }
+            let fill = if primary { if down { c.accent_down } else { kova.win.mix(c.accent, c.accent_hot, heat) } } else if down { c.pressed } else { kova.win.mix(rest, c.hover, heat) }
+            kova.win.round(b, all, radius, fill, if focus { if primary { c.text } else { c.indicator } } else if primary { fill } else { c.stroke })
+            let tint = if primary { c.on_accent } else { ink }
+            if p.kind == SELECT {
+                kova.win.text(b.dc, after_colon(name), kova.geom.Rect.new(f.px(13), 0, area.w - f.px(44), area.h), f.body, ink, kova.win.LEFT)
+                kova.win.icon(b, 0xE70D, kova.geom.Rect.new(area.w - f.px(29), f.px(1), f.px(20), area.h), kova.win.Fonts { icon: f.glyph, ..f }, ink)
+            } else if p.icon != 0 {
+                let (w, _) = kova.win.measure(b.dc, name, f.body, 0)
+                let (size, gap) = (f.px(22), f.px(12))
+                let x = (area.w - size - gap - w) / 2
+                kova.win.icon(b, p.icon, kova.geom.Rect.new(x, 0, size, area.h), f, tint)
+                kova.win.text(b.dc, name, kova.geom.Rect.new(x + size + gap, 0, w + 4, area.h), f.body, tint, kova.win.LEFT)
+            } else { kova.win.text(b.dc, name, all, f.body, tint, kova.win.CENTER) }
+        },
+    }
+    let _ = kova.win.W.blit(d.dc, area.x, area.y, area.w, area.h, b.dc, 0, 0, kova.win.SRCCOPY)
+    b.free()
+}
+
+/// The prompt a waiting hotkey field shows is the part of its name in front of the colon.
+priv fn p_typing(name: str) -> str { let at = std.text.find(name, ": ") ?? return name.clone(); name[0..at].clone() }
+
+pub fn after_colon(name: str) -> str {
+    let at = std.text.find(name, ": ") ?? return ""
+    name[at + 2..name.len()].clone()
+}
+
+/// WM_CTLCOLOREDIT. `edit` keeps the style handle.
+pub fn edit_colors(dc: u64, edit: u64) -> i64 needs { kova.win.W, std.Unsafe } {
+    let s = get(part(kova.win.W.get_long(edit, -21)).style)
+    let _ = kova.win.W.text_color(dc, kova.win.color(s.look.text))
+    let _ = kova.win.W.back_color(dc, kova.win.color(s.look.raised))
+    s.edit_brush.to_i64()
+}
+
+/// The frame around an edit field, drawn by its parent.
+pub fn field(b: kova.win.Surface, r: kova.geom.Rect, s: Style, focus: bool) needs { kova.win.W, std.Unsafe } {
+    kova.win.round(b, r, s.fonts.px(6), s.look.raised, if focus { s.look.indicator } else { s.look.stroke })
+}

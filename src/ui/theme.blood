@@ -1,0 +1,66 @@
+/// Design tokens. The values are measured from the reference picture; no other file holds interface colors.
+namespace kova.theme
+
+@repr(C) @derive(Copy, Eq) pub struct Palette {
+    pub dark: bool,
+    /// Backgrounds: content, title bar, navigation, fields, secondary buttons.
+    pub canvas: u32, pub title: u32, pub side: u32, pub raised: u32, pub button: u32,
+    pub hover: u32, pub pressed: u32, pub stroke: u32, pub divider: u32,
+    pub text: u32, pub secondary: u32, pub disabled: u32,
+    pub accent: u32, pub accent_hot: u32, pub accent_down: u32, pub on_accent: u32, pub indicator: u32, pub selected: u32,
+    pub switch_off: u32, pub switch_line: u32, pub knob_off: u32,
+    pub danger: u32, pub success: u32, pub warning: u32,
+}
+
+pub const DARK: Palette = Palette {
+    dark: true, canvas: 0x181B1D, title: 0x1F2225, side: 0x16191B, raised: 0x26292C, button: 0x1A1C1E,
+    hover: 0x2A2D31, pressed: 0x34383D, stroke: 0x414549, divider: 0x35383B,
+    text: 0xF3F4F6, secondary: 0xB5BAC1, disabled: 0x777D86,
+    accent: 0x0B76DF, accent_hot: 0x2087EC, accent_down: 0x0966C2, on_accent: 0xFFFFFF, indicator: 0x3CA7F4, selected: 0x1D2A37,
+    switch_off: 0x36393D, switch_line: 0x5A5E62, knob_off: 0xD7D7DA,
+    danger: 0xFF7B72, success: 0x4CC38A, warning: 0xF2B84B,
+}
+pub const LIGHT: Palette = Palette {
+    dark: false, canvas: 0xF8F9FA, title: 0xEEF1F5, side: 0xEDF0F4, raised: 0xFFFFFF, button: 0xF9FAFB,
+    hover: 0xE4E9EF, pressed: 0xD9E0E8, stroke: 0xC8CBD0, divider: 0xDCDFE4,
+    text: 0x17191D, secondary: 0x505763, disabled: 0x9298A1,
+    accent: 0x0C77E0, accent_hot: 0x2A8BEA, accent_down: 0x0A66C0, on_accent: 0xFFFFFF, indicator: 0x1583EA, selected: 0xD5E6F6,
+    switch_off: 0x727479, switch_line: 0x727479, knob_off: 0xFFFFFF,
+    danger: 0xC42B1C, success: 0x107C41, warning: 0x9A5B00,
+}
+pub const RECORDING: u32 = 0xE5484D
+/// Selection frame and crosshair, the same on every screen content.
+pub const SELECTION: u32 = 0x3CA7F4
+
+pub fn pick(t: kova.settings.Theme) -> Palette needs { kova.shell.Sh } {
+    match t { .Dark => DARK, .Light => LIGHT, .System => if kova.shell.system_is_light() { LIGHT } else { DARK } }
+}
+
+/// Window border, scroll bars and, through an unofficial uxtheme entry, popup menus in the same shade.
+pub fn apply(h: u64, look: Palette) needs { kova.win.W, kova.win.Com } {
+    let dark = look.dark
+    let (on, caption, ink, line) = (if dark { 1u32 } else { 0u32 }, kova.win.color(look.title), kova.win.color(look.text), kova.win.color(look.stroke))
+    let _ = kova.win.W.dwm_set(h, 20, mut on, 4)
+    let _ = kova.win.W.dwm_set(h, 34, mut line, 4)
+    let _ = kova.win.W.dwm_set(h, 35, mut caption, 4)
+    let _ = kova.win.W.dwm_set(h, 36, mut ink, 4)
+    scrollbars(h, look)
+    menus(look)
+    // Focus frames stay hidden until the keyboard is used in the window: UIS_SET with UISF_HIDEFOCUS and UISF_HIDEACCEL.
+    let _ = kova.win.W.send(h, 0x127, 0x30001, 0)
+}
+pub fn scrollbars(h: u64, look: Palette) needs { kova.win.W } { let _ = kova.win.W.set_theme(h, kova.win.wide(if look.dark { "DarkMode_Explorer" } else { "Explorer" }), 0) }
+pub fn menus(look: Palette) needs { kova.win.W, kova.win.Com } {
+    let ux = kova.win.W.load_library(kova.win.wide("uxtheme.dll"), 0, 0x800)
+    let mode = if ux == 0 { 0 } else { kova.win.W.proc_ordinal(ux, 135) }
+    let flush = if ux == 0 { 0 } else { kova.win.W.proc_ordinal(ux, 136) }
+    if mode == 0 || flush == 0 { return }
+    let _ = kova.win.Com.c1(mode, if look.dark { 2 } else { 3 })
+    let _ = kova.win.Com.c1(flush, 0)
+}
+/// Rounded corners for small windows without a caption.
+pub fn rounded(h: u64, look: Palette) needs { kova.win.W } {
+    let (corner, line) = (2u32, kova.win.color(look.stroke))
+    let _ = kova.win.W.dwm_set(h, 33, mut corner, 4)
+    let _ = kova.win.W.dwm_set(h, 34, mut line, 4)
+}

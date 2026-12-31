@@ -1,0 +1,72 @@
+/// Folders, settings on disk and collision-free capture files.
+namespace kova.files
+
+pub fn data_dir() -> str needs { std.sys.Env } { "${std.sys.Env.var("APPDATA") ?? "."}\\Kova Screen" }
+
+pub fn capture_dir(s: kova.settings.Settings) -> str needs { std.sys.Env } {
+    if s.storage.capture_dir is .Some(d) && !d.trim().is_empty() { return d.clone() }
+    "${std.sys.Env.var("USERPROFILE") ?? "."}\\Pictures\\Kova Screen"
+}
+
+pub fn recording_dir(s: kova.settings.Settings) -> str needs { std.sys.Env } {
+    if s.storage.recording_dir is .Some(d) && !d.trim().is_empty() { return d.clone() }
+    capture_dir(s)
+}
+
+pub fn stamp() -> kova.names.Stamp needs { kova.win.W } {
+    let t = kova.win.SysTime { year: 0, month: 0, dow: 0, day: 0, hour: 0, minute: 0, second: 0, ms: 0 }
+    kova.win.W.local_time(mut t)
+    kova.names.Stamp { year: t.year.to_u32(), month: t.month.to_u32(), day: t.day.to_u32(), hour: t.hour.to_u32(), minute: t.minute.to_u32(), second: t.second.to_u32() }
+}
+
+/// Creates the file under the first free name; an existing file is never touched.
+pub fn create(s: kova.settings.Settings, dir: str, ext: str) -> (str, std.os.Fd) needs { std.sys.Fs, kova.win.W } fails { kova.Fault } {
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { kind, .. } => { fail kova.Fault { text: kova.t("Der Ordner $dir konnte nicht angelegt werden: ${reason(kind)}.", "The folder $dir could not be created: ${reason(kind)}.") } } }
+    let stem = kova.names.stem(s.storage.filename_template, stamp())
+    for n in 0..1000u32 {
+        let path = "$dir\\${kova.names.candidate(stem, ext, n)}"
+        try {
+            let fd = std.sys.Fs.open(path, .CreateNew)?
+            return (path, move fd)
+        } catch { std.sys.IoError { kind, .. } => {
+            if kind != .Exists { fail kova.Fault { text: kova.t("$path konnte nicht angelegt werden: ${reason(kind)}.", "$path could not be created: ${reason(kind)}.") } }
+        } }
+    }
+    fail kova.Fault { text: kova.t("Alle Dateinamen für $stem sind vergeben.", "Every file name for $stem is taken.") }
+}
+
+pub fn save(s: kova.settings.Settings, ext: str, data: [u8]) -> str needs { std.sys.Fs, std.sys.Env, kova.win.W } fails { kova.Fault } {
+    let (path, fd) = create(s, capture_dir(s), ext)?
+    let done = try { std.sys.Fs.write_all(fd, data)?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close_quiet(move fd)
+    if !done {
+        // Only the file created above is removed.
+        let _ = std.sys.Fs.remove(path) ?? ()
+        fail kova.Fault { text: kova.t("$path konnte nicht geschrieben werden. Vielleicht ist das Laufwerk voll.", "$path could not be written. The disk may be full.") }
+    }
+    path
+}
+
+pub fn reason(k: std.sys.IoKind) -> str needs { kova.win.W } {
+    match k {
+        .NotFound => kova.t("der Pfad existiert nicht", "the path does not exist"), .Denied | .NotPermitted => kova.t("der Zugriff wurde verweigert", "access was denied"), .Exists => kova.t("der Name ist vergeben", "the name is taken"),
+        .NotDir => kova.t("ein Teil des Pfads ist eine Datei", "a part of the path is a file"), .Invalid => kova.t("der Pfad ist ungültig", "the path is not valid"), .Other { code } => kova.t("Windows-Fehler $code", "Windows error $code"), _ => kova.t("der Vorgang ist fehlgeschlagen", "the operation failed"),
+    }
+}
+
+/// Reads `settings.json`. A file that is not readable as settings is kept next to the new one.
+pub fn load(dir: str) -> (kova.settings.Settings, Option<str>) needs { kova.win.W, std.sys.Fs } {
+    let path = "$dir\\settings.json"
+    if !(std.sys.Fs.exists(path) ?? false) { return (kova.settings.Settings.default(), .None) }
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    if kova.settings.Settings.parse(text) is .Some(s) { return (s.clone(), .None) }
+    let _ = std.sys.Fs.rename(path, "$dir\\settings.damaged.json") ?? ()
+    (kova.settings.Settings.default(), .Some(kova.t("Die Einstellungsdatei war beschädigt. Kova Screen startet mit Standardwerten und hat die alte Datei als settings.damaged.json behalten.", "The settings file was damaged. Kova Screen started with default settings and kept the old file as settings.damaged.json.")))
+}
+
+pub fn store(dir: str, s: kova.settings.Settings) needs { kova.win.W, std.sys.Fs } fails { kova.Fault } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$dir\\settings.json", std.bytes.of_str(s.to_text()))?
+    } catch { std.sys.IoError { kind, .. } => fail kova.Fault { text: kova.t("Die Einstellungen konnten nicht gespeichert werden: ${reason(kind)}.", "The settings could not be saved: ${reason(kind)}.") } }
+}

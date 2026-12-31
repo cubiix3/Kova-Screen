@@ -1,0 +1,147 @@
+/// What installing and removing changes on the PC. Everything belongs to the current user.
+namespace kova.setup
+
+shareable extern service Sys {
+    fn next_window(parent: u64, after: u64, @ptr class: [u16], title: u64) -> u64 = "FindWindowExW";
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    fn image_path(h: u64, flags: u32, @ptr mut out: [u16], mut n: u32) -> i32 = "QueryFullProcessImageNameW";
+    fn delete_tree(root: u64, @ptr key: [u16]) -> i32 = "RegDeleteTreeW";
+    fn known_folder(@ptr id: [u8], flags: u32, token: u64, mut out: u64) -> i32 = "SHGetKnownFolderPath";
+}
+
+pub layer Os = { kova.win.W, kova.shell.Sh, kova.item.Ole, Sys }
+
+pub const PRODUCT: str = "Kova Screen"
+priv const LINK: str = "https://github.com/cubiix3/Kova-Screen"
+priv const PROGRAMS: str = "a77f5d77-2e2b-44c3-a6a2-aba601054a51"
+priv const DESKTOP: str = "b4bfcc3a-db2c-424c-b029-7fe99a87c641"
+priv const LOCAL: str = "f1b32785-6fba-4fcf-9d55-7b8e7f157091"
+
+/// `name` is the entry in the list of installed apps and the name of the shortcut.
+pub struct Target { pub dir: str, pub name: str }
+
+priv fn Target.key(t: Target) -> str { "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${t.name}" }
+pub fn Target.exe(t: Target) -> str { "${t.dir}\\$EXE" }
+/// The installed version, or nothing.
+pub fn Target.version(t: Target) -> str needs { kova.shell.Sh } { kova.shell.reg_text(t.key(), "DisplayVersion") }
+
+/// Where the app is installed now, otherwise the usual place.
+pub fn usual_dir(name: str) -> str needs { Os, kova.win.Com, std.Unsafe } {
+    let now = std.text.replace(kova.shell.reg_text(Target { dir: "", name: name.clone() }.key(), "InstallLocation"), "\"", "")
+    if now.is_empty() { "${folder(LOCAL)}\\$name" } else { now }
+}
+
+priv fn folder(id: str) -> str needs { Os, kova.win.Com, std.Unsafe } {
+    let p: u64 = 0
+    let ok = Sys.known_folder(kova.win.guid(id), 0, 0, mut p) >= 0
+    let path = if ok { kova.win.text_at(p) } else { "" }
+    kova.item.Ole.free(p)
+    path
+}
+
+priv fn same(a: str, b: str) -> bool { std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
+
+/// Asks a running app from this folder to exit and waits until its process is gone.
+priv fn close_app(t: Target) needs { Os } {
+    let class = kova.win.wide("KovaMain")
+    let found: Vec<u64> = []
+    let h = Sys.next_window(0, 0, class, 0)
+    while h != 0 { found.push(h); h = Sys.next_window(0, h, class, 0) }
+    for w in found {
+        let pid: u32 = 0
+        let _ = kova.win.W.window_thread(w, mut pid)
+        // SYNCHRONIZE and PROCESS_QUERY_LIMITED_INFORMATION
+        let p = Sys.open_process(0x101000, 0, pid)
+        if p == 0 { continue }
+        let (buf, n): (Vec<u16>, u32) = (Vec.filled(32_768, 0u16), 32_768)
+        if Sys.image_path(p, 0, mut buf, mut n) != 0 && same(kova.win.narrow(buf[0..n.to_u64()]), t.exe()) {
+            let _ = kova.win.W.post(w, kova.msg.ACTION, 12, 0)
+            // A running recording is finished first.
+            let _ = kova.win.W.wait(p, 15_000)
+        }
+        let _ = kova.win.W.close(p)
+    }
+}
+
+pub fn install(t: Target, p: Payload, app: Vec<u8>) needs { Os, kova.win.Com, std.sys.Fs, std.Unsafe } fails { kova.Fault } {
+    close_app(t)
+    let bytes = app.len()
+    try {
+        std.sys.Fs.make_dir_all(t.dir)?
+        // The app comes first: while an old version runs, nothing has been changed yet.
+        std.sys.Fs.write(t.exe(), app)?
+        for (name, data) in p.files { bytes += data.len(); std.sys.Fs.write("${t.dir}\\$name", data)? }
+    } catch { std.sys.IoError { kind, path } => {
+        if kind is .Denied && (std.sys.Fs.exists(t.exe()) ?? false) { fail kova.Fault { text: kova.t("Kova Screen läuft noch. Beende die App über ihr Symbol im Infobereich der Taskleiste und versuche es dann erneut.", "Kova Screen is still running. Exit it with its icon in the notification area and try again.") } }
+        fail kova.Fault { text: kova.t("$path konnte nicht geschrieben werden: ${kova.files.reason(kind)}.", "$path could not be written: ${kova.files.reason(kind)}.") }
+    } }
+    // The uninstaller up to version 0.1.4.
+    let _ = std.sys.Fs.remove("${t.dir}\\uninstall.exe") ?? ()
+    let remove = "\"${t.exe()}\" --uninstall \"/N=${t.name}\""
+    let ok = shortcut(t)
+    for (name, value) in [("DisplayName", t.name.clone()), ("DisplayIcon", t.exe()), ("DisplayVersion", kova.VERSION), ("Publisher", "Kova Contributors"), ("InstallLocation", t.dir.clone()), ("UninstallString", remove.clone()), ("QuietUninstallString", "$remove /S"), ("URLInfoAbout", LINK), ("HelpLink", LINK)] { ok = kova.shell.set_reg_text(t.key(), name, value) && ok }
+    for (name, value) in [("NoModify", 1u32), ("NoRepair", 1), ("EstimatedSize", (bytes / 1024).to_u32())] { ok = kova.shell.set_reg_number(t.key(), name, value) && ok }
+    if !ok { fail kova.Fault { text: kova.t("Die Dateien sind installiert, aber der Startmenüeintrag oder der Eintrag unter „Installierte Apps“ fehlt.", "The files are installed, but the Start menu entry or the entry in “Installed apps” is missing.") } }
+}
+
+/// Removes the app. Settings, history and captures stay.
+pub fn remove(t: Target) needs { Os, kova.win.Com, std.sys.Fs, std.Unsafe } fails { kova.Fault } {
+    close_app(t)
+    // The program that started this copy may still be closing.
+    for _ in 0..50u32 {
+        let _ = std.sys.Fs.remove(t.exe()) ?? ()
+        if !(std.sys.Fs.exists(t.exe()) ?? false) { break }
+        kova.win.W.sleep(100)
+    }
+    if std.sys.Fs.exists(t.exe()) ?? false { fail kova.Fault { text: kova.t("${t.exe()} wird noch benutzt. Beende Kova Screen und versuche es erneut.", "${t.exe()} is still in use. Exit Kova Screen and try again.") } }
+    for f in FILES { let _ = std.sys.Fs.remove("${t.dir}\\$f") ?? () }
+    // Fails while the folder holds something else, and that is right.
+    let _ = std.sys.Fs.remove(t.dir) ?? ()
+    if std.text.contains(std.text.ascii_lower_str(kova.shell.autostart("KovaScreen")), std.text.ascii_lower_str(t.exe())) { let _ = kova.shell.set_autostart("KovaScreen", "", false) }
+    for place in [PROGRAMS, DESKTOP] {
+        let link = "${folder(place)}\\${t.name}.lnk"
+        if same(link_target(link), t.exe()) { let _ = std.sys.Fs.remove(link) ?? () }
+    }
+    let _ = Sys.delete_tree(kova.shell.HKCU, kova.win.wide(t.key()))
+    // Left behind by the installer up to version 0.1.4.
+    if t.name == PRODUCT { let _ = Sys.delete_tree(kova.shell.HKCU, kova.win.wide("Software\\Kova Contributors\\Kova Screen")) }
+}
+
+/// Text a COM method can read. Freed with `release`.
+priv fn text_block(s: str) -> u64 needs { kova.win.W } {
+    let w = kova.win.wide(s)
+    let p = kova.win.block(w.len() * 2)
+    let _ = kova.win.W.copy_wide_in(p, w, w.len() * 2)
+    p
+}
+
+/// A shell link and its file side, or zeros.
+priv fn new_link() -> (u64, u64) needs { Os, kova.win.Com, std.Unsafe } {
+    let link: u64 = 0
+    if kova.item.Ole.create(kova.win.guid("00021401-0000-0000-c000-000000000046"), 0, 1, kova.win.guid("000214f9-0000-0000-c000-000000000046"), mut link) < 0 { return (0, 0) }
+    (link, kova.win.query(link, "0000010b-0000-0000-c000-000000000046"))
+}
+
+priv fn shortcut(t: Target) -> bool needs { Os, kova.win.Com, std.Unsafe } {
+    let (link, file) = new_link()
+    if file == 0 { return false }
+    let (exe, dir, path) = (text_block(t.exe()), text_block(t.dir), text_block("${folder(PROGRAMS)}\\${t.name}.lnk"))
+    let ok = kova.win.Com.c2(kova.win.method(link, 20), link, exe) >= 0 && kova.win.Com.c2(kova.win.method(link, 9), link, dir) >= 0 && kova.win.Com.c3(kova.win.method(file, 6), file, path, 1) >= 0
+    for p in [exe, dir, path] { kova.win.release(p) }
+    kova.win.drop_com(mut file)
+    kova.win.drop_com(mut link)
+    ok
+}
+
+priv fn link_target(path: str) -> str needs { Os, kova.win.Com, std.Unsafe } {
+    let (link, file) = new_link()
+    if file == 0 { return "" }
+    let (name, out) = (text_block(path), kova.win.block(65_536))
+    let ok = kova.win.Com.c3(kova.win.method(file, 5), file, name, 0) >= 0 && kova.win.Com.c5(kova.win.method(link, 3), link, out, 32_768, 0, 0) >= 0
+    let target = if ok { kova.win.text_at(out) } else { "" }
+    kova.win.release(name)
+    kova.win.release(out)
+    kova.win.drop_com(mut file)
+    kova.win.drop_com(mut link)
+    target
+}

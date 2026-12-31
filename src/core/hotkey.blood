@@ -1,0 +1,86 @@
+/// Global hotkey bindings such as `Ctrl+Shift+R`.
+namespace kova.hotkey
+
+pub const ALT: u32 = 1
+pub const CTRL: u32 = 2
+pub const SHIFT: u32 = 4
+pub const WIN: u32 = 8
+pub const VK_PRINT: u32 = 0x2C
+pub const VK_ESCAPE: u32 = 0x1B
+
+@derive(Copy, Eq, Show) pub struct Hotkey { pub mods: u32, pub vk: u32 }
+
+/// `None` for an unknown key, a missing key or more than one key.
+pub fn Hotkey.parse(text: str) -> Option<Hotkey> {
+    let mods: u32 = 0
+    let vk: u32 = 0
+    for raw in text.split("+") {
+        let part = std.text.ascii_lower_str(raw.trim())
+        let bit = match_mod(part)
+        if bit != 0 { mods = mods | bit; continue }
+        if vk != 0 { return .None }
+        vk = key_code(part)
+        if vk == 0 { return .None }
+    }
+    if vk == 0 { .None } else { .Some(Hotkey { mods, vk }) }
+}
+
+pub fn Hotkey.text(k: Hotkey) -> str {
+    let out: str = ""
+    if k.mods & CTRL != 0 { out.push("Ctrl+") }
+    if k.mods & SHIFT != 0 { out.push("Shift+") }
+    if k.mods & ALT != 0 { out.push("Alt+") }
+    if k.mods & WIN != 0 { out.push("Win+") }
+    out.push(key_name(k.vk) ?? "?")
+    out
+}
+
+/// A plain letter or digit would swallow normal typing in every program.
+pub fn Hotkey.is_safe(k: Hotkey) -> bool {
+    let typing = (k.vk >= 0x30 && k.vk <= 0x5A) || k.vk == 0x20 || k.vk == 0x0D || k.vk == 0x09 || k.vk == 0x08
+    !typing || k.mods & (CTRL | ALT | WIN) != 0
+}
+
+priv fn match_mod(s: str) -> u32 {
+    if s == "ctrl" || s == "control" { return CTRL }
+    if s == "shift" { return SHIFT }
+    if s == "alt" { return ALT }
+    if s == "win" || s == "super" || s == "meta" || s == "cmd" { return WIN }
+    0
+}
+
+/// The first name of a code is the one written back.
+priv const NAMES: [(str, u32); 29] = [
+    ("PrintScreen", 0x2C), ("prtsc", 0x2C), ("prtscr", 0x2C), ("print", 0x2C), ("snapshot", 0x2C), ("druck", 0x2C), ("drucken", 0x2C),
+    ("Insert", 0x2D), ("Delete", 0x2E), ("Home", 0x24), ("End", 0x23), ("PageUp", 0x21), ("PageDown", 0x22),
+    ("Space", 0x20), ("Enter", 0x0D), ("return", 0x0D), ("Escape", 0x1B), ("esc", 0x1B), ("Tab", 0x09), ("Backspace", 0x08),
+    ("Left", 0x25), ("Up", 0x26), ("Right", 0x27), ("Down", 0x28), ("Pause", 0x13),
+    ("arrowleft", 0x25), ("arrowup", 0x26), ("arrowright", 0x27), ("arrowdown", 0x28),
+]
+
+priv fn key_code(s: str) -> u32 {
+    if s.len() == 1 {
+        let b = s.byte(0).to_u32()
+        if b >= 97 && b <= 122 { return b - 32 }
+        if b >= 48 && b <= 57 { return b }
+    }
+    if s.starts_with("f") && s.len() <= 3 {
+        let n = std.num.parse_u64(s[1..s.len()]) ?? 0
+        if n >= 1 && n <= 24 { return 0x6F + n.to_u32() }
+    }
+    for i in 0..NAMES.len() {
+        if std.text.ascii_lower_str(NAMES[i].0) == s { return NAMES[i].1 }
+    }
+    0
+}
+
+pub fn key_name(vk: u32) -> Option<str> {
+    if (vk >= 0x41 && vk <= 0x5A) || (vk >= 0x30 && vk <= 0x39) {
+        let s: str = ""
+        std.text.push_scalar(mut s, vk)
+        return .Some(s)
+    }
+    if vk >= 0x70 && vk <= 0x87 { return .Some("F${vk - 0x6F}") }
+    for i in 0..NAMES.len() { if NAMES[i].1 == vk { return .Some(NAMES[i].0.clone()) } }
+    .None
+}

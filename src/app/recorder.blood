@@ -1,0 +1,224 @@
+/// The recording thread: takes a frame per tick, hands it to the encoder and completes the file.
+namespace kova.recorder
+
+pub struct Job {
+    pub ctx: kova.capture.Ctx,
+    pub settings: kova.settings.Settings,
+    pub gif: bool,
+    /// 0 records `area` of the display.
+    pub window: u64,
+    pub monitor: u64,
+    /// The recorded pixels, relative to the display or window.
+    pub area: kova.geom.Rect,
+    /// The selection reached onto another display.
+    pub clipped: bool,
+    /// Manual-reset events: `stop` ends the recording, `run` is set while it is not paused.
+    pub stop: u64,
+    pub run: u64,
+    /// The control bar, which gets the elapsed seconds.
+    pub bar: u64,
+    /// The bar could not be hidden from captures.
+    pub bar_visible: bool,
+}
+
+shareable extern service Threads { @c_symbol("kova_record_thread") fn record() -> std.ffi.CFn<u64>; }
+
+/// Starts the thread and returns its handle, or 0.
+pub fn start(move job: Job) -> u64 needs { kova.win.W, Threads } {
+    let raw = std.hot.box_new_shared<Job>(move job)
+    let t = kova.win.W.create_thread(0, 0, Threads.record(), raw, 0, 0)
+    if t == 0 { std.hot.box_drop<Job>(raw) }
+    t
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Fits a selection to the display that shows most of it. MP4 needs even sizes.
+pub fn plan(want: kova.geom.Rect, displays: [kova.geom.Rect], gif: bool) -> Option<(u64, kova.geom.Rect, bool)> {
+    let at = kova.geom.best_overlap(want, displays) ?? return .None
+    let part = want.intersect(displays[at])
+    let area = if gif { part } else { kova.select.even(part) }
+    if area.is_empty() { return .None }
+    .Some((at, area, part != want))
+}
+
+pub fn clock(seconds: u64) -> str {
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60)
+    if h > 0 { "$h:${two(m)}:${two(s)}" } else { "${two(m)}:${two(s)}" }
+}
+
+@c_fn("kova_record_thread") pub fn thread(raw: u64) -> u32 {
+    provide { std.sys.Host, kova.win.W, kova.gpu.Rt, kova.mp4.Mf, kova.history.Sql, kova.shell.Sh, kova.item.Ole } { provide { std.Unsafe, kova.win.Com } {
+        let job = std.hot.box_into_inner<Job>(raw)
+        let main = job.ctx.main
+        kova.gpu.enter()
+        let done = try { record(job)? } catch { kova.Fault { text } => kova.capture.Done { note: kova.capture.Note { title: kova.t("Aufnahme fehlgeschlagen", "Recording failed"), body: text, problem: true, topic: .Film }, upload: .None } }
+        kova.gpu.leave()
+        let _ = kova.win.W.post(main, kova.msg.RECORDER, 0, std.hot.box_new_shared<kova.capture.Done>(move done).to_i64())
+    } }
+    0
+}
+
+/// Room that must stay free on the drive.
+priv const RESERVE: u64 = 209_715_200
+
+priv fn space(path: str) -> u64 needs { kova.win.W } {
+    let (free, total, all) = (0u64, 0u64, 0u64)
+    if kova.win.W.disk_free(kova.win.wide(path), mut free, mut total, mut all) == 0 { return std.u64.MAX }
+    free
+}
+
+struct Gif { enc: kova.gif.Encoder, fd: std.os.Fd, out: Vec<u8>, frame: Vec<u32>, written: u64, limit: u64, cut: bool, w: u64, h: u64 }
+/// What the encoders report back. `ms` is the recorded time.
+struct Result { ms: f64, frames: u64, w: u32, h: u32, bad: str }
+
+priv fn record(job: Job) -> kova.capture.Done
+    needs { std.sys.Fs, std.sys.Env, kova.win.W, kova.win.Com, kova.gpu.Rt, kova.mp4.Mf, kova.history.Sql, kova.shell.Sh, kova.item.Ole, std.Unsafe } fails { kova.Fault } {
+    let r = job.settings.recording
+    let fps = if job.gif { r.gif_fps } else { r.mp4_fps }
+    let dir = kova.files.recording_dir(job.settings)
+    let _ = std.sys.Fs.make_dir_all(dir) ?? ()
+    if space(dir) < RESERVE { fail kova.Fault { text: kova.t("Das Laufwerk für Aufnahmen ist fast voll.", "The drive for recordings is almost full.") } }
+    // Half a tick between frames: two buffers then never hold only old pictures on a fast display.
+    let feed = kova.gpu.Feed.open(if job.window != 0 { .Window { hwnd: job.window } } else { .Monitor { handle: job.monitor } }, .Some(job.area), if job.gif { r.gif_cursor() } else { r.include_cursor }, 500.0 / fps.to_f64())?
+    let warnings: Vec<str> = []
+    let ready = try { feed.first()?; kova.files.create(job.settings, dir, if job.gif { "gif" } else { "mp4" })? } catch { kova.Fault { text } => { feed.close(); fail kova.Fault { text } } }
+    let (path, fd) = move ready
+    let got = try { if job.gif { to_gif(job, fps, dir, move fd, mut feed, mut warnings) } else {
+        std.sys.Fs.close_quiet(move fd)
+        to_mp4(job, fps, dir, path, mut feed, mut warnings)?
+    } } catch { kova.Fault { text } => Result { ms: 0.0, frames: 0, w: 0, h: 0, bad: text } }
+    feed.close()
+    if got.frames == 0 { let _ = std.sys.Fs.remove(path) ?? () }
+    if !got.bad.is_empty() { fail kova.Fault { text: got.bad } }
+    if got.frames == 0 { fail kova.Fault { text: kova.t("Es wurde kein Bild aufgenommen. Vielleicht wurde zu früh gestoppt.", "No picture was recorded. It may have been stopped too early.") } }
+
+    if job.clipped { warnings.push(kova.t("Nur der Teil auf einem Monitor wurde aufgenommen.", "Only the part on one display was recorded.")) }
+    if got.w != job.area.w.to_u32() { warnings.push(kova.t("Auf ${got.w} × ${got.h} verkleinert (maximale GIF-Breite).", "Scaled to ${got.w} × ${got.h} (maximum GIF width).")) }
+    if job.bar_visible { warnings.push(kova.t("Die Aufnahmeleiste ist auf dieser Windows-Version im Video sichtbar.", "The recording bar is visible in the video on this version of Windows.")) }
+    let size = (std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail kova.Fault { text: kova.t("$path ist während der Aufnahme verschwunden.", "$path disappeared while it was recorded.") } }).len
+    let id = kova.capture.record(job.ctx, job.settings, path, if job.gif { .Gif } else { .Video }, size, got.w, got.h)
+    if job.settings.upload.copy_recording_path {
+        try { kova.clipboard.set_text(job.ctx.main, path)? } catch { kova.Fault { .. } => warnings.push(kova.t("Der Pfad wurde nicht kopiert.", "The path was not copied.")) }
+    }
+    let lines: Vec<str> = ["${kova.history.file_name(path)}\n${clock((got.ms / 1000.0).to_u64())} · ${kova.size_text(size)}"]
+    for t in warnings { lines.push(t.clone()) }
+    let u = job.settings.upload
+    kova.capture.Done {
+        note: kova.capture.Note { title: kova.t("Aufnahme gespeichert", "Recording saved"), body: std.text.join(lines, "\n"), topic: .Film, path: path.clone(), thumb: kova.item.thumbnail(path, kova.capture.THUMB_W, kova.capture.THUMB_H) },
+        upload: if job.gif && u.enabled && u.auto_upload_gifs { .Some(kova.upload.Job { ctx: job.ctx.clone(), settings: job.settings.clone(), path, id }) } else { .None },
+    }
+}
+
+priv fn to_mp4(job: Job, fps: u32, dir: str, path: str, mut feed: kova.gpu.Feed, mut warnings: Vec<str>) -> Result
+    needs { kova.win.W, kova.win.Com, kova.mp4.Mf, std.Unsafe } fails { kova.Fault } {
+    let r = job.settings.recording
+    let (w, h) = (job.area.w.to_u32(), job.area.h.to_u32())
+    let writer = kova.mp4.Writer.open(path, job.area.w, job.area.h, fps, kova.settings.bitrate(w, h, fps, r.quality), r.hardware_encoding)?
+    let problem = ""
+    let (ms, why) = run(job, fps, dir) { n: u64 => try {
+        let _ = feed.next()?
+        let v = feed.map()?
+        problem = try { let _ = writer.push(v, n)?; "" } catch { kova.Fault { text } => text }
+        feed.unmap()
+        problem.is_empty()
+    } catch { kova.Fault { text } => { problem = text; false } } }
+    if !why.is_empty() { warnings.push(why) }
+    if !problem.is_empty() { warnings.push(kova.t("Die Aufnahme endete vorzeitig. $problem", "The recording ended early. $problem")) }
+    let frames = writer.frames
+    let bad = try { writer.finish()?; "" } catch { kova.Fault { text } => text }
+    Result { ms, frames, w, h, bad }
+}
+
+priv fn to_gif(job: Job, fps: u32, dir: str, move fd: std.os.Fd, mut feed: kova.gpu.Feed, mut warnings: Vec<str>) -> Result
+    needs { std.sys.Fs, kova.win.W, kova.win.Com, std.Unsafe } {
+    let r = job.settings.recording
+    let g = Gif {
+        enc: kova.gif.Encoder.new(job.area.w.to_u32(), job.area.h.to_u32(), r.gif_max_width), fd: move fd, out: [], frame: Vec.filled(job.area.area().to_u64(), 0u32),
+        written: 0, limit: r.gif_max_size_mb.to_u64() * 1_048_576, cut: false, w: job.area.w.to_u64(), h: job.area.h.to_u64(),
+    }
+    let problem = ""
+    let (ms, why) = run(job, fps, dir) { n: u64 => try {
+        // An unchanged picture only lengthens the previous frame, which the time of the next one does anyway.
+        if feed.next()? || n == 0 {
+            g.take(feed)?
+            g.enc.push(g.frame, n * 1000 / fps.to_u64(), mut g.out)
+            g.cut = g.written + g.out.len() + g.enc.tail() > g.limit
+            if g.out.len() > 1_048_576 { g.store()? }
+        }
+        !g.cut
+    } catch { kova.Fault { text } => { problem = text; false } } }
+    if !why.is_empty() { warnings.push(why) }
+    if !problem.is_empty() { warnings.push(kova.t("Die Aufnahme endete vorzeitig. $problem", "The recording ended early. $problem")) }
+    if g.cut { g.enc.cut(mut g.out); warnings.push(kova.t("Das GIF hat sein Größenlimit erreicht.", "The GIF reached its size limit.")) } else { g.enc.finish(ms.to_u64(), mut g.out) }
+    let bad = try { g.store()?; "" } catch { kova.Fault { text } => text }
+    let Gif { enc, fd, .. } = move g
+    std.sys.Fs.close_quiet(move fd)
+    Result { ms, frames: enc.frames, w: enc.w.to_u32(), h: enc.h.to_u32(), bad }
+}
+
+/// Calls `frame` with the number of every tick until the recording ends or `frame` returns `false`.
+/// Returns the recorded time without pauses in milliseconds, and why it ended when that needs explaining.
+priv fn run(job: Job, fps: u32, dir: str, frame: u64 -> bool from { frame }) -> (f64, str) needs { kova.win.W } {
+    let timer = kova.win.W.create_timer(0, 0, 2, 0x1F0003)
+    defer { let _ = kova.win.W.close(timer) }
+    let step = 1000.0 / fps.to_f64()
+    let limit = job.settings.recording.max_duration_secs.to_f64() * 1000.0
+    let start = kova.win.now_ms()
+    let next: u64 = 0
+    let (seconds, checked) = (0u64, 0u64)
+    let _ = kova.win.W.post(job.bar, kova.msg.BAR_TIME, 0, 0)
+    while true {
+        let due = start + next.to_f64() * step - kova.win.now_ms()
+        if due > 0.05 {
+            let after = -(due * 10_000.0).to_i64()
+            let _ = kova.win.W.start_timer(timer, mut after, 0, 0, 0, 0)
+            if kova.win.W.wait_many(2, [job.stop, timer], 0, 0xffffffff) == 0 { break }
+        } else if kova.win.W.wait(job.stop, 0) == 0 { break }
+        if kova.win.W.wait(job.run, 0) != 0 {
+            let from = kova.win.now_ms()
+            if kova.win.W.wait_many(2, [job.stop, job.run], 0, 0xffffffff) == 0 { return (from - start, "") }
+            start += kova.win.now_ms() - from
+            continue
+        }
+        let at = kova.win.now_ms() - start
+        if limit > 0.0 && at >= limit { return (limit, "") }
+        if job.window != 0 && kova.win.W.is_window(job.window) == 0 { return (at, "") }
+        // Ticks that passed while the last frame was encoded are skipped, so the timing stays right.
+        let n = std.num.max(next, (at / step).to_u64())
+        next = n + 1
+        if !frame(n) { return (next.to_f64() * step, "") }
+        // The first frame waits for the encoder to load, which must not leave a gap.
+        if n == 0 { start = kova.win.now_ms() }
+        let s = (at / 1000.0).to_u64()
+        if s != seconds {
+            seconds = s
+            let _ = kova.win.W.post(job.bar, kova.msg.BAR_TIME, s, 0)
+        }
+        if s >= checked + 5 {
+            checked = s
+            if space(dir) < RESERVE { return (at, kova.t("Gestoppt, weil das Laufwerk fast voll ist.", "Stopped because the drive is almost full.")) }
+        }
+    }
+    (kova.win.now_ms() - start, "")
+}
+
+/// Copies the staged picture; missing parts of a window that shrank become black.
+priv fn Gif.take(mut g: Gif, feed: kova.gpu.Feed) needs { kova.win.W, kova.win.Com, std.Unsafe } fails { kova.Fault } {
+    let v = feed.map()?
+    let have = std.num.min(v.w.to_u64(), g.w)
+    for y in 0..g.h {
+        let row = y * g.w
+        let n = if y < v.h.to_u64() { have } else { 0 }
+        if n > 0 { let _ = kova.win.W.copy_words_out(mut g.frame[row..row + n], v.at + y * v.pitch, n * 4) }
+        for x in n..g.w { g.frame[row + x] = 0xff000000 }
+    }
+    feed.unmap()
+    kova.pixels.opaque(mut g.frame)
+}
+
+priv fn Gif.store(mut g: Gif) needs { kova.win.W, std.sys.Fs } fails { kova.Fault } {
+    std.sys.Fs.write_all(g.fd, g.out) catch { std.sys.IoError { .. } => fail kova.Fault { text: kova.t("Das GIF konnte nicht geschrieben werden. Vielleicht ist das Laufwerk voll.", "The GIF could not be written. The disk may be full.") } }
+    g.written += g.out.len()
+    g.out.clear()
+}

@@ -1,0 +1,67 @@
+/// Sends one file to vgy.me and records the result. The main window runs one upload at a time.
+namespace kova.upload
+
+pub struct Job { pub ctx: kova.capture.Ctx, pub settings: kova.settings.Settings, pub path: str, pub id: i64 }
+
+shareable extern service Threads { @c_symbol("kova_upload_thread") fn run() -> std.ffi.CFn<u64>; }
+
+pub fn start(move job: Job) -> bool needs { kova.win.W, Threads } {
+    let raw = std.hot.box_new_shared<Job>(move job)
+    if kova.win.spawn(Threads.run(), raw) { return true }
+    std.hot.box_drop<Job>(raw)
+    false
+}
+
+@c_fn("kova_upload_thread") pub fn thread(raw: u64) -> u32 {
+    provide { std.sys.Host, kova.win.W, kova.history.Sql, kova.shell.Sh, kova.http.Net } { provide { std.Unsafe } {
+        let job = std.hot.box_into_inner<Job>(raw)
+        let main = job.ctx.main
+        mark(job, .Running)
+        let note = try { send(job)? } catch { kova.Fault { text } => {
+            mark(job, .Failed)
+            kova.capture.Note { title: kova.t("Hochladen fehlgeschlagen", "Upload failed"), body: kova.t("Die Datei ist auf deinem PC gespeichert. $text", "The file is saved on your PC. $text"), problem: true, topic: .Upload }
+        } }
+        let _ = kova.win.W.post(main, kova.msg.UPLOAD_DONE, 0, std.hot.box_new_shared<kova.capture.Note>(move note).to_i64())
+    } }
+    0
+}
+
+priv fn mark(job: Job, s: kova.history.Sent) needs { kova.win.W, kova.history.Sql } {
+    if job.id == 0 { return }
+    try { let db = kova.history.Db.open("${job.ctx.dir}\\history.db")?; let _ = db.mark(job.id, s) ?? (); db.close() } catch { kova.Fault { .. } => {} }
+}
+
+priv fn endpoint() -> str needs { std.sys.Env } {
+    // A test server on this machine may stand in for vgy.me. Other values are ignored, so the key cannot leak.
+    let local = std.sys.Env.var_non_empty("KOVA_UPLOAD_URL") ?? ""
+    if local.starts_with("http://") && kova.vgy.endpoint_ok(local) { local } else { kova.vgy.ENDPOINT }
+}
+
+priv fn send(job: Job) -> kova.capture.Note needs { std.sys.Fs, std.sys.Env, kova.win.W, kova.history.Sql, kova.shell.Sh, kova.http.Net, std.Unsafe } fails { kova.Fault } {
+    let name = kova.history.file_name(job.path)
+    let url = endpoint()
+    if !kova.vgy.accepts(name) { fail kova.Fault { text: kova.t("vgy.me nimmt keine MP4-Dateien an.", "vgy.me does not accept MP4 files.") } }
+    let st = std.sys.Fs.stat(job.path) catch { std.sys.IoError { .. } => fail kova.Fault { text: kova.t("$name gibt es nicht mehr.", "$name no longer exists.") } }
+    let limit = job.settings.upload.max_upload_mb.to_u64() * 1_048_576
+    if st.len == 0 { fail kova.Fault { text: kova.t("Die Datei ist leer.", "The file is empty.") } }
+    if st.len > limit { fail kova.Fault { text: kova.t("Die Datei hat ${kova.size_text(st.len)}, erlaubt sind ${kova.size_text(limit)}.", "The file has ${kova.size_text(st.len)}; the limit is ${kova.size_text(limit)}.") } }
+    let data = std.sys.Fs.read(job.path) catch { std.sys.IoError { .. } => fail kova.Fault { text: kova.t("$name konnte nicht gelesen werden.", "$name could not be read.") } }
+    let t: i64 = 0
+    let _ = kova.win.W.qpc(mut t)
+    let boundary = "----KovaScreen${t}x${kova.win.W.process_id()}x${kova.win.W.thread_id()}"
+    let body = kova.vgy.body(boundary, name, data, kova.shell.load_secret(job.ctx.secret))?
+    let (status, reply) = kova.http.call("POST", url, kova.vgy.content_type(boundary), body, 120)?
+    let links = kova.vgy.parse_reply(status, reply)?
+    if job.id != 0 {
+        try { let db = kova.history.Db.open("${job.ctx.dir}\\history.db")?; let _ = db.uploaded(job.id, links) ?? (); db.close() } catch { kova.Fault { .. } => {} }
+    }
+    let link = pick(job.settings, links.page, links.direct)
+    if !job.settings.upload.copy_url { return kova.capture.Note { title: kova.t("Hochgeladen", "Uploaded"), body: link, topic: .Upload } }
+    try { kova.clipboard.set_text(job.ctx.main, link)?; kova.capture.Note { title: kova.t("Hochgeladen, Link kopiert", "Uploaded, link copied"), body: link, topic: .Upload } }
+    catch { kova.Fault { .. } => kova.capture.Note { title: kova.t("Hochgeladen, Link nicht kopiert", "Uploaded, link not copied"), body: link, topic: .Upload } }
+}
+
+pub fn pick(s: kova.settings.Settings, page: str, direct: str) -> str {
+    let first = if s.upload.url_kind is .Direct { direct } else { page }
+    if !first.is_empty() { first.clone() } else if direct.is_empty() { page.clone() } else { direct.clone() }
+}

@@ -1,0 +1,30 @@
+namespace kova.names_tests
+
+priv fn at() -> kova.names.Stamp { kova.names.Stamp { year: 2026, month: 1, day: 9, hour: 7, minute: 5, second: 3 } }
+
+test "the default template expands" {
+    assert kova.names.stem("KovaScreen_{date}_{time}", at()) == "KovaScreen_2026-01-09_07-05-03"
+    assert kova.names.stem("{year}{month}{day}-{hour}{minute}{second}", at()) == "20260109-070503"
+}
+
+test "characters and names Windows rejects are replaced" {
+    assert kova.names.sanitize("a/b\\c:d*e?f") == "a_b_c_d_e_f"
+    assert kova.names.sanitize("..\\..\\evil") == "_.._evil"
+    assert kova.names.sanitize("  name. . ") == "name"
+    assert kova.names.sanitize("...") == "KovaScreen"
+    assert kova.names.sanitize("CON") == "_CON" && kova.names.sanitize("com1.txt") == "_com1.txt"
+    assert kova.names.sanitize("console") == "console"
+    assert kova.names.sanitize("{unknown}") == "_unknown_"
+    assert kova.names.sanitize("Größe 日本") == "Größe 日本"
+}
+
+test "long names are cut on a character boundary" {
+    let long: str = ""
+    for _ in 0..200 { long.push("ß") }
+    let cut = kova.names.sanitize(long)
+    assert cut.len() == 240
+}
+
+test "collisions number the file" {
+    assert kova.names.candidate("a", "png", 0) == "a.png" && kova.names.candidate("a", "png", 12) == "a_12.png"
+}

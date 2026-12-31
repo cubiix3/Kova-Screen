@@ -1,0 +1,120 @@
+/// Explorer, sound, autostart and the credential store.
+namespace kova.shell
+
+pub const HKCU: u64 = 0xffffffff80000001
+priv const RUN: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+
+@repr(C) @derive(Copy) struct Credential {
+    flags: u32, kind: u32, target: u64, comment: u64, written: u64, size: u32, pad: u32, blob: u64, persist: u32, attrs: u32, attr: u64, alias: u64, user: u64,
+}
+
+shareable extern service Sh {
+    fn execute(h: u64, @ptr verb: [u16], @ptr file: [u16], @ptr args: [u16], dir: u64, show: i32) -> u64 = "ShellExecuteW";
+    fn play(@ptr file: [u16], module: u64, flags: u32) -> i32 = "PlaySoundW";
+    fn reg_set(root: u64, @ptr key: [u16], @ptr name: [u16], kind: u32, @ptr data: [u16], n: u32) -> i32 = "RegSetKeyValueW";
+    fn reg_set_int(root: u64, @ptr key: [u16], @ptr name: [u16], kind: u32, mut v: u32, n: u32) -> i32 = "RegSetKeyValueW";
+    fn reg_get(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut data: [u16], mut n: u32) -> i32 = "RegGetValueW";
+    fn reg_get_int(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: u64, mut v: u32, mut n: u32) -> i32 = "RegGetValueW";
+    fn reg_delete(root: u64, @ptr key: [u16], @ptr name: [u16]) -> i32 = "RegDeleteKeyValueW";
+    fn cred_write(c: Credential, flags: u32) -> i32 = "CredWriteW";
+    fn cred_read(@ptr target: [u16], kind: u32, flags: u32, mut out: u64) -> i32 = "CredReadW";
+    fn cred_delete(@ptr target: [u16], kind: u32, flags: u32) -> i32 = "CredDeleteW";
+    fn cred_free(p: u64) = "CredFree";
+}
+
+/// Opens a file, folder or https link with its default program.
+pub fn open(target: str) -> bool needs { Sh } { Sh.execute(0, kova.win.wide("open"), kova.win.wide(target), [0u16], 0, 1) > 32 }
+
+pub fn reveal(path: str) -> bool needs { Sh } {
+    Sh.execute(0, kova.win.wide("open"), kova.win.wide("explorer.exe"), kova.win.wide("/select,\"$path\""), 0, 1) > 32
+}
+
+pub fn shutter() needs { Sh, std.sys.Env } {
+    let _ = Sh.play(kova.win.wide("${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}\\Media\\Windows Notify System Generic.wav"), 0, 0x20003)
+}
+
+pub fn windows_build() -> str needs { Sh, kova.win.W } {
+    let (buf, n): (Vec<u16>, u32) = (Vec.filled(32, 0u16), 64)
+    // HKEY_LOCAL_MACHINE
+    if Sh.reg_get(0xffffffff80000002, kova.win.wide("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), kova.win.wide("CurrentBuildNumber"), 2, 0, mut buf, mut n) != 0 || n < 2 { return "?" }
+    kova.win.narrow(buf[0..n.to_u64() / 2 - 1])
+}
+
+pub fn exe_path() -> str needs { kova.win.W } {
+    let buf: Vec<u16> = Vec.filled(32_768, 0u16)
+    let n = kova.win.W.module_path(0, mut buf, 32_768).to_u64()
+    kova.win.narrow(buf[0..n])
+}
+
+/// Text below HKEY_CURRENT_USER; empty when it is missing.
+pub fn reg_text(key: str, name: str) -> str needs { Sh } {
+    let buf: Vec<u16> = Vec.filled(4096, 0u16)
+    let n: u32 = 8192
+    if Sh.reg_get(HKCU, kova.win.wide(key), kova.win.wide(name), 2, 0, mut buf, mut n) != 0 || n < 2 { return "" }
+    kova.win.narrow(buf[0..n.to_u64() / 2 - 1])
+}
+pub fn set_reg_text(key: str, name: str, value: str) -> bool needs { Sh } {
+    let v = kova.win.wide(value)
+    Sh.reg_set(HKCU, kova.win.wide(key), kova.win.wide(name), 1, v, (v.len() * 2).to_u32()) == 0
+}
+pub fn set_reg_number(key: str, name: str, value: u32) -> bool needs { Sh } {
+    let v = value
+    Sh.reg_set_int(HKCU, kova.win.wide(key), kova.win.wide(name), 4, mut v, 4) == 0
+}
+
+/// `name` is the registry value, so a test profile never touches the installed app.
+pub fn set_autostart(name: str, args: str, on: bool) -> bool needs { Sh, kova.win.W } {
+    if on { return set_reg_text(RUN, name, "\"${exe_path()}\" $args") }
+    let rc = Sh.reg_delete(HKCU, kova.win.wide(RUN), kova.win.wide(name))
+    rc == 0 || rc == 2
+}
+
+pub fn autostart(name: str) -> str needs { Sh } { reg_text(RUN, name) }
+
+/// Windows 11 opens the Snipping Tool on Print Screen unless this value is 0.
+pub fn release_print_screen() needs { Sh } {
+    let (key, name) = (kova.win.wide("Control Panel\\Keyboard"), kova.win.wide("PrintScreenKeyForSnippingEnabled"))
+    let (v, n) = (1u32, 4u32)
+    if Sh.reg_get_int(HKCU, key, name, 0x10, 0, mut v, mut n) == 0 && v == 0 { return }
+    let _ = set_reg_number("Control Panel\\Keyboard", "PrintScreenKeyForSnippingEnabled", 0)
+}
+
+/// Whether Windows apps use the light theme.
+pub fn system_is_light() -> bool needs { Sh } {
+    let (v, n) = (1u32, 4u32)
+    let _ = Sh.reg_get_int(HKCU, kova.win.wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), kova.win.wide("AppsUseLightTheme"), 0x10, 0, mut v, mut n)
+    v != 0
+}
+
+/// Stores the secret for this Windows user; an empty one is deleted.
+pub fn store_secret(target: str, secret: str) needs { Sh, kova.win.W, std.Unsafe } fails { kova.Fault } {
+    if secret.is_empty() {
+        if Sh.cred_delete(kova.win.wide(target), 1, 0) == 0 && kova.win.W.last_error() != 1168 { fail kova.Fault { text: kova.t("Der Schlüssel konnte nicht aus der Anmeldeinformationsverwaltung entfernt werden.", "The key could not be removed from Credential Manager.") } }
+        return
+    }
+    let bytes = std.bytes.of_str(secret)
+    // CRED_MAX_CREDENTIAL_BLOB_SIZE
+    if bytes.len() > 2560 { fail kova.Fault { text: kova.t("Der Schlüssel ist zu lang.", "The key is too long.") } }
+    let name = kova.win.wide(target)
+    let mem = kova.win.block(bytes.len() + name.len() * 2)
+    let _ = kova.win.W.copy_wide_in(mem, name, name.len() * 2)
+    let blob = mem + name.len() * 2
+    let _ = kova.win.W.copy_bytes_in(blob, bytes, bytes.len())
+    let ok = Sh.cred_write(Credential { flags: 0, kind: 1, target: mem, comment: 0, written: 0, size: bytes.len().to_u32(), pad: 0, blob, persist: 2, attrs: 0, attr: 0, alias: 0, user: 0 }, 0)
+    let zero: Vec<u8> = Vec.filled(bytes.len(), 0u8)
+    let _ = kova.win.W.copy_bytes_in(blob, zero, bytes.len())
+    kova.win.release(mem)
+    if ok == 0 { fail kova.Fault { text: kova.t("Der Schlüssel konnte nicht in der Anmeldeinformationsverwaltung gespeichert werden.", "The key could not be saved in Credential Manager.") } }
+}
+
+pub fn load_secret(target: str) -> str needs { Sh, kova.win.W, std.Unsafe } {
+    let p: u64 = 0
+    if Sh.cred_read(kova.win.wide(target), 1, 0, mut p) == 0 || p == 0 { return "" }
+    let c = std.ffi.Ptr.from_raw<Credential>(p).read()
+    let out: Vec<u8> = Vec.filled(c.size.to_u64(), 0u8)
+    if c.size > 0 { let _ = kova.win.W.copy_bytes_out(mut out, c.blob, c.size.to_u64()) }
+    Sh.cred_free(p)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes(out)
+    b.to_str() ?? ""
+}

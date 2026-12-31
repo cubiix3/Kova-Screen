@@ -1,0 +1,41 @@
+/// The one state machine that decides what a hotkey, the overlay or the recorder may do next.
+/// It is pure: callers run the returned effect.
+namespace kova.machine
+
+@derive(Copy, Eq, Show, Hash) pub enum Phase { Idle, Selecting, Countdown, Recording, Paused, Finalizing }
+
+@derive(Copy, Eq, Show) pub enum Event {
+    /// The selector opened for a screenshot or a recording.
+    Pick,
+    /// The selection was handed to the screenshot worker.
+    PickedStill,
+    PickedRecording { countdown: bool },
+    /// Start without the selector.
+    CountdownDone,
+    Cancel,
+    TogglePause,
+    Stop,
+    /// The recorder thread ended by itself or after a stop.
+    Ended,
+}
+
+@derive(Copy, Eq, Show) pub enum Effect { None, OpenSelector, CloseSelector, StartCountdown, StartRecorder, PauseRecorder, ResumeRecorder, StopRecorder }
+
+/// `None` means the event is not allowed now and must be ignored.
+pub fn step(p: Phase, e: Event) -> Option<(Phase, Effect)> {
+    match (p, e) {
+        (.Idle, .Pick) => .Some((.Selecting, .OpenSelector)),
+        (.Selecting, .Cancel) | (.Selecting, .Stop) | (.Selecting, .PickedStill) => .Some((.Idle, .CloseSelector)),
+        (.Selecting, .PickedRecording { countdown: true }) => .Some((.Countdown, .StartCountdown)),
+        (.Selecting, .PickedRecording { countdown: false }) => .Some((.Recording, .StartRecorder)),
+        (.Countdown, .CountdownDone) => .Some((.Recording, .StartRecorder)),
+        (.Countdown, .Cancel) | (.Countdown, .Stop) => .Some((.Idle, .None)),
+        (.Recording, .TogglePause) => .Some((.Paused, .PauseRecorder)),
+        (.Paused, .TogglePause) => .Some((.Recording, .ResumeRecorder)),
+        (.Recording, .Stop) | (.Paused, .Stop) => .Some((.Finalizing, .StopRecorder)),
+        (.Recording, .Ended) | (.Paused, .Ended) | (.Finalizing, .Ended) => .Some((.Idle, .None)),
+        _ => .None,
+    }
+}
+
+pub fn Phase.is_recording(p: Phase) -> bool { p is .Recording | .Paused }

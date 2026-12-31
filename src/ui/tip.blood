@@ -1,0 +1,56 @@
+/// Tooltips. One small window per style block, created on first use and moved from then on.
+namespace kova.tip
+
+shareable extern service Proc { @c_symbol("kova_tip_proc") fn proc() -> std.ffi.CFn<u64>; }
+pub fn register() needs { kova.win.W, Proc, std.Unsafe } { kova.win.register("KovaTip", Proc.proc(), 32512, 0x20000) }
+
+priv const WIDTH: i32 = 320
+
+/// Shows `text` under the control. An empty text hides the tooltip.
+pub fn show(style: u64, over: u64, text: str) needs { kova.win.W, std.Unsafe } {
+    let s = kova.ui.get(style)
+    if text.is_empty() { if s.tip != 0 { let _ = kova.win.W.show(s.tip, 0) }; return }
+    let e = kova.win.Edges { l: 0, t: 0, r: 0, b: 0 }
+    let _ = kova.win.W.window_rect(over, mut e)
+    let f = s.fonts
+    let dc = kova.win.W.get_dc(0)
+    let (one, _) = kova.win.measure(dc, text, f.small, 0)
+    let (w, h) = kova.win.measure(dc, text, f.small, kova.geom.min(one + 2, f.px(WIDTH)))
+    let _ = kova.win.W.release_dc(0, dc)
+    let (ww, hh) = (w + f.px(20), h + f.px(12))
+    let area = kova.geom.Rect.new((e.l + e.r - ww) / 2, e.b + f.px(6), ww, hh)
+    if kova.screen.monitor_at(kova.geom.Point { x: (e.l + e.r) / 2, y: e.b }) is .Some(m) {
+        if area.bottom() > m.work.bottom() { area.y = e.t - f.px(6) - hh }
+        area.x = kova.geom.clamp(area.x, m.work.x + f.px(4), m.work.right() - ww - f.px(4))
+    }
+    if s.tip == 0 {
+        s.tip = kova.win.open("KovaTip", text, 0x080000A8, 0x80000000, area, kova.win.W.get_ancestor(over, 2), style)
+        if s.tip == 0 { return }
+        kova.theme.rounded(s.tip, s.look)
+        kova.ui.set(style, s)
+    } else { let _ = kova.win.W.set_text(s.tip, kova.win.wide(text)) }
+    let _ = kova.win.W.set_pos(s.tip, -1, area.x, area.y, ww, hh, 0x50)
+    let _ = kova.win.W.invalidate_all(s.tip, 0, 0)
+}
+
+@c_fn("kova_tip_proc")
+pub fn proc(h: u64, m: u32, wp: u64, lp: i64) -> i64 {
+    provide { kova.win.W } { provide { std.Unsafe } {
+        let style = kova.win.state_of(h, m, lp)
+        match m {
+            kova.win.WM_ERASEBKGND => return 1,
+            kova.win.WM_NCHITTEST => return -1,
+            kova.win.WM_PAINT => { if style != 0 {
+                let s = kova.ui.get(style)
+                kova.win.paint(h) { dc, area =>
+                    kova.win.fill(dc, area, s.look.raised)
+                    let f = s.fonts
+                    kova.win.text(dc, kova.win.text_of(h), kova.geom.Rect.new(f.px(10), f.px(5), area.w - f.px(20) + 2, area.h - f.px(8)), f.small, s.look.text, 0x0810)
+                }
+                return 0
+            } },
+            _ => {},
+        }
+        kova.win.W.def_proc(h, m, wp, lp)
+    } }
+}

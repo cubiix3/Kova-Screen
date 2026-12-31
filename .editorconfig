@@ -8,14 +8,8 @@ trim_trailing_whitespace = true
 indent_style = space
 indent_size = 4
 
-[*.{ts,js,json,jsonc,html,css,yml,yaml,md}]
+[*.{json,yml,yaml,md}]
 indent_size = 2
 
 [*.md]
 trim_trailing_whitespace = false
-
-[*.rs]
-indent_size = 4
-
-[Makefile]
-indent_style = tab

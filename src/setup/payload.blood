@@ -1,0 +1,53 @@
+/// The setup is the app itself with a few files behind its end. `scripts/build.ps1` writes them as
+/// `u32 name length, u64 size, name, data`, followed by the `u64` start of the first one and MAGIC.
+namespace kova.setup
+
+priv const MAGIC: str = "KOVASET1"
+pub const EXE: str = "kova-screen.exe"
+/// What comes with the app. Removal deletes only these and the app.
+pub const FILES: [str; 3] = ["LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md"]
+
+pub struct Payload { pub start: u64, pub files: Vec<(str, Vec<u8>)> }
+
+/// Whether this program file is a setup. Reads only its last bytes.
+pub fn is_setup(path: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return false }
+    let tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    let size = std.sys.Fs.size(fd) ?? 0
+    if size > 8 { let _ = std.sys.Fs.read_at(fd, size - 8, 8, mut tail) ?? 0 }
+    std.sys.Fs.close_quiet(move fd)
+    std.slice.eq(tail, std.bytes.of_str(MAGIC))
+}
+
+/// `None` when the payload is damaged.
+pub fn unpack(b: Vec<u8>) -> Option<Payload> {
+    if b.len() < 16 { return .None }
+    let end = b.len() - 16
+    if !std.slice.eq(b[end + 8..b.len()], std.bytes.of_str(MAGIC)) { return .None }
+    let start = number(b, end, 8)
+    let at = start
+    if at >= end { return .None }
+    let files: Vec<(str, Vec<u8>)> = []
+    while at < end {
+        if end - at < 12 { return .None }
+        let (name_len, size) = (number(b, at, 4), number(b, at + 4, 8))
+        at += 12
+        if name_len > end - at || size > end - at - name_len { return .None }
+        let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+        raw.push_bytes(b.slice(at, at + name_len))
+        at += name_len
+        let name = raw.to_str() ?? ""
+        let known = false
+        for f in FILES { if f == name { known = true } }
+        if !known { return .None }
+        files.push((name, b.slice(at, at + size)))
+        at += size
+    }
+    .Some(Payload { start, files: move files })
+}
+
+priv fn number(b: Vec<u8>, at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = v | b[at + i].to_u64() << (8 * i) }
+    v
+}

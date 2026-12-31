@@ -1,0 +1,12 @@
+namespace kova
+
+/// A failure the user gets to read.
+@derive(Eq, Show) pub struct Fault { pub text: str }
+
+pub fn size_text(bytes: u64) -> str needs { kova.win.W } {
+    if bytes < 1024 { return "$bytes B" }
+    let tenths = bytes * 10 / 1024
+    let unit: u64 = 0
+    while tenths >= 10_240 && unit < 2 { tenths = tenths / 1024; unit += 1 }
+    "${tenths / 10}${kova.t(",", ".")}${tenths % 10} ${["KB", "MB", "GB"][unit]}"
+}

@@ -1,0 +1,116 @@
+/// Selection rules of the capture overlay, free of any window handling.
+/// Points and rectangles are virtual-desktop pixels.
+namespace kova.select
+
+/// A smaller drag counts as a click on the window below.
+pub const MIN_SIZE: i32 = 4
+priv const GRIP: i32 = 6
+
+/// Which edges a drag moves: -1 low edge, 1 high edge, 0 none. Both zero moves the whole rectangle.
+@derive(Copy, Eq, Show) pub struct Grip { pub start: kova.geom.Rect, pub from: kova.geom.Point, pub ex: i32, pub ey: i32 }
+
+@derive(Copy, Eq, Show) pub enum Drag { None, New { anchor: kova.geom.Point }, Adjust { grip: Grip } }
+
+@derive(Copy) pub struct Selector {
+    pub desktop: kova.geom.Rect,
+    /// Recordings keep the rectangle on screen for adjusting until Enter.
+    pub adjustable: bool,
+    pub cursor: kova.geom.Point,
+    pub drag: Drag = .None,
+    pub rect: Option<kova.geom.Rect> = .None,
+    /// Arrow keys shift the drag end away from the mouse; the shift lasts until the button is released.
+    pub shift: kova.geom.Point = kova.geom.Point { x: 0, y: 0 },
+}
+
+pub fn Selector.new(desktop: kova.geom.Rect, cursor: kova.geom.Point, adjustable: bool) -> Selector {
+    Selector { desktop, adjustable, cursor }
+}
+
+pub fn Selector.selection(s: Selector) -> Option<kova.geom.Rect> {
+    if s.drag is .New { anchor } {
+        let r = kova.geom.Rect.from_corners(anchor, s.cursor)
+        return if r.is_empty() { .None } else { .Some(r) }
+    }
+    s.rect
+}
+
+pub fn grip_at(r: kova.geom.Rect, p: kova.geom.Point) -> Option<Grip> {
+    if !r.inflate(GRIP).contains(p) { return .None }
+    .Some(Grip { start: r, from: p, ex: edge(p.x, r.x, r.right()), ey: edge(p.y, r.y, r.bottom()) })
+}
+
+priv fn edge(v: i32, lo: i32, hi: i32) -> i32 {
+    let (a, b) = ((v - lo).abs(), (v - hi).abs())
+    if a <= GRIP && a <= b { -1 } else if b <= GRIP { 1 } else { 0 }
+}
+
+pub fn Selector.press(mut s: Selector, p: kova.geom.Point) {
+    s.shift = kova.geom.Point { x: 0, y: 0 }
+    s.cursor = s.inside(p)
+    if s.rect is .Some(r) && grip_at(r, s.cursor) is .Some(grip) { s.drag = .Adjust { grip }; return }
+    s.rect = .None
+    s.drag = .New { anchor: s.cursor }
+}
+
+pub fn Selector.motion(mut s: Selector, p: kova.geom.Point) {
+    s.cursor = s.inside(kova.geom.Point { x: p.x + s.shift.x, y: p.y + s.shift.y })
+    if s.drag is .Adjust { grip } { s.rect = .Some(adjusted(grip, s.cursor, s.desktop)) }
+}
+
+@derive(Copy, Eq, Show) pub enum Release { Pending, Region { r: kova.geom.Rect }, Click }
+
+pub fn Selector.release(mut s: Selector, p: kova.geom.Point) -> Release {
+    s.motion(p)
+    let was_new = s.drag is .New { .. }
+    let sel = s.selection()
+    s.drag = .None
+    s.shift = kova.geom.Point { x: 0, y: 0 }
+    if !was_new { return .Pending }
+    let .Some(r) = sel else { return .Click }
+    if r.w < MIN_SIZE || r.h < MIN_SIZE { return .Click }
+    if s.adjustable { s.rect = .Some(r); return .Pending }
+    .Region { r }
+}
+
+/// Arrow keys: move the finished rectangle, or the free corner while dragging.
+pub fn Selector.nudge(mut s: Selector, dx: i32, dy: i32) {
+    if s.drag is .None && s.rect is .Some(r) { s.rect = .Some(moved(r, dx, dy, s.desktop)); return }
+    let next = s.inside(kova.geom.Point { x: s.cursor.x + dx, y: s.cursor.y + dy })
+    if s.drag is .New { .. } | .Adjust { .. } {
+        s.shift = kova.geom.Point { x: s.shift.x + next.x - s.cursor.x, y: s.shift.y + next.y - s.cursor.y }
+    }
+    s.cursor = next
+    if s.drag is .Adjust { grip } { s.rect = .Some(adjusted(grip, s.cursor, s.desktop)) }
+}
+
+priv fn Selector.inside(s: Selector, p: kova.geom.Point) -> kova.geom.Point {
+    kova.geom.Point {
+        x: kova.geom.clamp(p.x, s.desktop.x, s.desktop.right()),
+        y: kova.geom.clamp(p.y, s.desktop.y, s.desktop.bottom()),
+    }
+}
+
+pub fn moved(r: kova.geom.Rect, dx: i32, dy: i32, area: kova.geom.Rect) -> kova.geom.Rect {
+    kova.geom.Rect {
+        x: kova.geom.clamp(r.x + dx, area.x, area.right() - r.w),
+        y: kova.geom.clamp(r.y + dy, area.y, area.bottom() - r.h),
+        w: r.w, h: r.h,
+    }
+}
+
+pub fn adjusted(g: Grip, p: kova.geom.Point, area: kova.geom.Rect) -> kova.geom.Rect {
+    let (dx, dy) = (p.x - g.from.x, p.y - g.from.y)
+    if g.ex == 0 && g.ey == 0 { return moved(g.start, dx, dy, area) }
+    let (x0, x1) = side(g.start.x, g.start.right(), g.ex, dx, area.x, area.right())
+    let (y0, y1) = side(g.start.y, g.start.bottom(), g.ey, dy, area.y, area.bottom())
+    kova.geom.Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+priv fn side(lo: i32, hi: i32, which: i32, d: i32, min: i32, max: i32) -> (i32, i32) {
+    if which < 0 { (kova.geom.clamp(lo + d, min, hi - MIN_SIZE), hi) }
+    else if which > 0 { (lo, kova.geom.max(kova.geom.min(hi + d, max), lo + MIN_SIZE)) }
+    else { (lo, hi) }
+}
+
+/// Encoders need even dimensions.
+pub fn even(r: kova.geom.Rect) -> kova.geom.Rect { kova.geom.Rect { x: r.x, y: r.y, w: r.w - r.w % 2, h: r.h - r.h % 2 } }

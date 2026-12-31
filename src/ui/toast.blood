@@ -1,0 +1,127 @@
+/// The status card after a capture. It never takes the focus and is left out of screen captures.
+namespace kova.toast
+
+priv const SECONDS: u32 = 5
+priv const WIDE: i32 = 396
+priv const PAD: i32 = 14
+priv const PIC_W: i32 = 108
+priv const PIC_H: i32 = 72
+
+// What a button asks the main window for, in `kova.msg.CARD`
+pub const OPEN: u32 = 3
+pub const CLIP: u32 = 4
+pub const PIN: u32 = 5
+priv const GONE: u32 = 6
+
+struct Toast { main: u64, note: kova.capture.Note, style: u64 }
+
+shareable extern service Proc { @c_symbol("kova_toast_proc") fn proc() -> std.ffi.CFn<u64>; }
+pub fn register() needs { kova.win.W, Proc, std.Unsafe } { kova.win.register("KovaToast", Proc.proc(), 32512, 0x20000) }
+
+pub fn show(main: u64, move note: kova.capture.Note, look: kova.theme.Palette, animate: bool) -> u64 needs { kova.win.W, kova.ui.Ctl, std.sys.Env, std.Unsafe } {
+    let m = kova.screen.monitor_at(kova.screen.cursor()) ?? { drop_note(note); return 0 }
+    let style = kova.ui.style(look, m.dpi, animate)
+    let f = kova.ui.get(style).fonts
+    kova.ui.set(style, kova.ui.Style { back: look.raised, ..kova.ui.get(style) })
+    let pad = f.px(PAD)
+    let left = if note.thumb != 0 { pad + f.px(PIC_W + 12) } else { pad + f.px(34) }
+    let dc = kova.win.W.get_dc(0)
+    let (_, lines) = if note.body.is_empty() { (0i32, 0i32) } else { kova.win.measure(dc, note.body, f.small, f.px(WIDE) - left - pad) }
+    let _ = kova.win.W.release_dc(0, dc)
+    let acts = !note.path.is_empty()
+    let text = f.px(22) + kova.geom.min(lines, f.px(110)) + f.px(4)
+    let h = 2 * pad + kova.geom.max(text + if acts { f.px(38) } else { 0 }, if note.thumb != 0 { f.px(PIC_H) } else { 0 })
+    let gap = f.px(16)
+    let (w, title, picture) = (f.px(WIDE), note.title.clone(), std.text.ascii_lower_str(note.path))
+    let raw = std.hot.box_new<Toast>(Toast { main, note: move note, style })
+    let hwnd = kova.win.open("KovaToast", title, 0x08000088, 0x82000000, kova.geom.Rect.new(m.work.right() - w - gap, m.work.bottom() - h - gap, w, h), 0, raw)
+    if hwnd == 0 { drop_note(std.hot.box_into_inner<Toast>(raw).note); kova.ui.drop_style(style); return 0 }
+    let _ = kova.win.hide_from_captures(hwnd)
+    kova.theme.rounded(hwnd, look)
+    let _ = kova.ui.add(hwnd, style, kova.ui.ICON, GONE, 0xE8BB, kova.t("Schließen", "Close"), false, kova.geom.Rect.new(w - f.px(34), f.px(8), f.px(26), f.px(26)))
+    if acts {
+        let still = picture.ends_with(".png") || picture.ends_with(".jpg") || picture.ends_with(".webp")
+        let x = left
+        let row = kova.win.W.get_dc(hwnd)
+        for (n, name) in [(OPEN, kova.t("Öffnen", "Open")), (CLIP, kova.t("Kopieren", "Copy")), (PIN, kova.t("Anheften", "Pin"))] {
+            if n == PIN && !still { continue }
+            let (tw, _) = kova.win.measure(row, name, f.body, 0)
+            let _ = kova.ui.add(hwnd, style, kova.ui.BUTTON, n, 0, name, false, kova.geom.Rect.new(x, h - pad - f.px(28), tw + f.px(18), f.px(28)))
+            x += tw + f.px(18 + 6)
+        }
+        let _ = kova.win.W.release_dc(hwnd, row)
+    }
+    let _ = kova.win.W.set_timer(hwnd, 1, SECONDS * 1000, 0)
+    let _ = kova.win.W.show(hwnd, 4)
+    hwnd
+}
+
+pub fn drop_note(n: kova.capture.Note) needs { kova.win.W } { if n.thumb != 0 { let _ = kova.win.W.delete_object(n.thumb) } }
+
+@c_fn("kova_toast_proc")
+pub fn proc(h: u64, m: u32, wp: u64, lp: i64) -> i64 {
+    provide { kova.win.W } { provide { std.Unsafe } {
+        if m == kova.win.WM_DRAWITEM { kova.ui.draw(kova.ui.item(lp)); return 1 }
+        let raw = kova.win.state_of(h, m, lp)
+        if raw == 0 { return kova.win.W.def_proc(h, m, wp, lp) }
+        match m {
+            kova.win.WM_NCDESTROY => {
+                let _ = kova.win.W.set_long(h, -21, 0)
+                let t = std.hot.box_into_inner<Toast>(raw)
+                drop_note(t.note)
+                kova.ui.drop_style(t.style)
+                let _ = kova.win.W.post(t.main, kova.msg.TOAST_GONE, h, 0)
+                return 0
+            },
+            kova.win.WM_TIMER => {
+                // The card stays while the pointer is on it.
+                let e = kova.win.Edges { l: 0, t: 0, r: 0, b: 0 }
+                let _ = kova.win.W.window_rect(h, mut e)
+                if e.rect().contains(kova.screen.cursor()) { let _ = kova.win.W.set_timer(h, 1, 1000, 0) } else { let _ = kova.win.W.destroy_window(h) }
+                return 0
+            },
+            kova.win.WM_COMMAND => {
+                if wp >> 16 != 0 { return 0 }
+                let n = (wp & 0xfff).to_u32()
+                let (main, path) = std.hot.try_with_box<Toast, (u64, str)>(raw) { t => (t.main, t.note.path.clone()) } ?? (0u64, "")
+                if n != GONE && main != 0 { let _ = kova.win.W.post(main, kova.msg.CARD, n.to_u64(), std.hot.box_new<str>(path).to_i64()) }
+                let _ = kova.win.W.destroy_window(h)
+                return 0
+            },
+            kova.win.WM_CLOSE => { let _ = kova.win.W.destroy_window(h); return 0 },
+            kova.win.WM_MOUSEACTIVATE => return 3,
+            kova.win.WM_ERASEBKGND => return 1,
+            kova.win.WM_PAINT => {
+                let .Some(t) = std.hot.try_box_take<Toast>(raw) else { return kova.win.while_busy(h, m, wp, lp) }
+                t.paint(h)
+                std.hot.box_put<Toast>(raw, move t)
+                return 0
+            },
+            _ => {},
+        }
+        kova.win.W.def_proc(h, m, wp, lp)
+    } }
+}
+
+priv fn Toast.paint(t: Toast, h: u64) needs { kova.win.W, std.Unsafe } {
+    let s = kova.ui.get(t.style)
+    let (c, f) = (s.look, s.fonts)
+    kova.win.paint_on(h) { b, area =>
+        kova.win.fill(b.dc, area, c.raised)
+        let pad = f.px(PAD)
+        let left = if t.note.thumb != 0 { pad + f.px(PIC_W + 12) } else { pad + f.px(34) }
+        if t.note.thumb != 0 {
+            let cell = kova.geom.Rect.new(pad, pad, f.px(PIC_W), f.px(PIC_H))
+            kova.win.fill(b.dc, cell, c.side)
+            kova.win.bitmap(b, t.note.thumb, cell)
+        }
+        // On a picture the sign needs a ground of its own.
+        let sign = if t.note.thumb != 0 { kova.geom.Rect.new(pad + f.px(4), pad + f.px(4), f.px(20), f.px(20)) } else { kova.geom.Rect.new(pad, pad, f.px(22), f.px(22)) }
+        let tone = if t.note.problem { c.danger } else { c.success }
+        kova.win.round(b, sign, sign.w / 2, tone, tone)
+        kova.win.icon(b, if t.note.problem { 0xE783u32 } else { 0xE73E }, sign, kova.win.Fonts { icon: f.cap, ..f }, c.raised)
+        kova.win.text(b.dc, t.note.title, kova.geom.Rect.new(left, pad, area.w - left - f.px(36), f.px(22)), f.strong, c.text, kova.win.LEFT)
+        let foot = if t.note.path.is_empty() { 0 } else { f.px(34) }
+        kova.win.text(b.dc, t.note.body, kova.geom.Rect.new(left, pad + f.px(24), area.w - left - pad, area.h - 2 * pad - f.px(24) - foot), f.small, c.secondary, kova.win.WRAP)
+    }
+}

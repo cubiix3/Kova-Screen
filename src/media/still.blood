@@ -1,0 +1,23 @@
+/// Screenshots to file formats and back.
+namespace kova.media
+
+pub fn extension(f: kova.settings.Format) -> str { match f { .Png => "png", .Jpeg => "jpg", .Webp => "webp" } }
+
+pub fn encode(b: kova.pixels.Bitmap, f: kova.settings.Format, quality: u32) -> Vec<u8> needs { kova.win.W } fails { kova.Fault } {
+    let px = b.px.clone()
+    kova.pixels.swap_red_blue(mut px)
+    let img = image.Image { w: b.w, h: b.h, pixels: move px }
+    try {
+        match f { .Png => image.png.encode(img)?, .Jpeg => image.jpeg.encode(img, quality)?, .Webp => image.webp_encode(img)? }
+    } catch { _ => fail kova.Fault { text: kova.t("Der Screenshot konnte nicht als ${extension(f)} gespeichert werden.", "The screenshot could not be encoded as ${extension(f)}.") } }
+}
+
+/// For the clipboard; empty when encoding fails, because the plain image is there as well.
+pub fn png(b: kova.pixels.Bitmap) -> Vec<u8> needs { kova.win.W } { encode(b, .Png, 100) ?? [] }
+
+pub fn decode(data: [u8]) -> kova.pixels.Bitmap needs { kova.win.W } fails { kova.Fault } {
+    let img = image.decode(data, image.Caps.default()) catch { _ => fail kova.Fault { text: kova.t("Die Bilddatei konnte nicht gelesen werden.", "The image file could not be read.") } }
+    let px = img.pixels.clone()
+    kova.pixels.swap_red_blue(mut px)
+    kova.pixels.Bitmap { w: img.w, h: img.h, px: move px }
+}

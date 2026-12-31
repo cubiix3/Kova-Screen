@@ -19,16 +19,17 @@ account system and no telemetry, so the interesting attack surface is small.
 
 | Surface | Handling |
 | --- | --- |
-| The vgy.me user key | Stored in Windows Credential Manager, never in a config file. Write-only across the app's internal boundary: it can be saved and its presence queried, but no code path returns it to the UI. Never logged, never in an error message. |
-| Upload deletion links | A capability — anyone holding one can delete the upload. Stored locally, excluded from logs, from `Debug` output and from everything sent to the frontend. Only followed when they point at the provider's own host. |
-| Upload requests | HTTPS only; a non-`https` endpoint is refused outright. Bounded connect and response timeouts, a redirect limit, a maximum upload size, and a cap on how much of a response is read. |
-| Response parsing | Every field beyond the error flag is optional, so a changed or hostile response produces a message rather than a panic. Server-supplied text is length-capped before it reaches a toast. |
-| Filenames | The filename template is user input that becomes a path. It is reduced to a single path component: separators, control characters and Windows-reserved device names are rewritten, so a template cannot traverse out of the capture folder. |
-| Capture size | Captures are bounds-checked before allocation, so a malformed monitor rect or a hostile window extent cannot become a huge allocation. |
-| IPC | Commands that act on a file take a history id, never a path, so a crafted call cannot make the app open or delete an arbitrary file. |
+| The vgy.me user key | Stored in Windows Credential Manager, never in a file. It can be saved, replaced and removed; the settings only show that one exists. Never part of an error message. The app writes no log. |
+| Upload deletion links | A capability: anyone holding one can delete the upload. Stored in the local history database and never shown. |
+| Upload requests | WinHTTP with the Windows certificate checks, HTTPS only, to vgy.me only (tests can name a local server with `KOVA_UPLOAD_URL`). Redirects are not followed. Bounded timeouts, a maximum upload size and a cap on how much of a response is read. Blood's own TLS is not used, because its authors mark it as unaudited. |
+| Response parsing | A changed or hostile response produces a message. Links must use HTTPS, and a deletion link is only followed to vgy.me. |
+| Filenames | The filename template becomes a path. It is reduced to a single component: separators, control characters and reserved device names are replaced, so a template cannot leave the capture folder. |
+| Saved files | New captures never replace an existing file. Deleting moves files to the Recycle Bin. |
 | The multipart body | The filename is escaped before it enters a header, so it cannot inject header lines or break out of its quoting. |
+| DLL loading | Libraries are loaded from the Windows system folder only, so a DLL placed next to the setup in the download folder is not picked up. |
+| Setup | Per user, without administrator rights. The attached files are accepted only under their three expected names. Removal deletes only what was installed. |
 
-Tests assert the secret-handling properties above. If you find a path that leaks
+If you find a path that leaks
 one, that is a valid report even without a full exploit.
 
 ## Out of scope
@@ -42,39 +43,11 @@ one, that is a valid report even without a full exploit.
 
 ## Dependencies
 
-Dependabot alerts and security updates are enabled. Dependencies are kept few
-and deliberately boring; the notable ones are `tauri`, `windows`, `image`,
-`rusqlite`, `ureq` and `rustls`.
+The app uses the Blood standard library, Blood's `image` package and Windows
+components. `package.lock` pins the package by commit and hash;
+`scripts/setup.ps1` pins the compiler and LLVM by SHA-256. Blood is a young
+language, so memory errors in the parts that call Windows are possible: reports
+about them are welcome.
 
-### Linux-only transitive dependencies
-
-`Cargo.lock` resolves dependencies for every platform Tauri supports, not just
-the one we ship. Tauri's tray implementation pulls in the GTK stack — `gtk`,
-`atk`, `glib`, `libappindicator` — for Linux. Those crates are behind a target
-gate and are **never compiled into the Windows binary**:
-
-```bash
-# Lists the crate and its dependents on Linux
-cargo tree -i glib --target all
-
-# Prints "nothing to print" for the target we actually ship
-cargo tree -i glib --target x86_64-pc-windows-msvc
-```
-
-Advisories against those crates are reported by Dependabot, because it reads
-the lockfile rather than the build graph. They do not affect a Kova Screen
-release. Check an alert against the Windows target before treating it as
-exploitable here.
-
-### GHSA-wrw7-89jp-8q8g (`glib` 0.18)
-
-[RUSTSEC-2024-0429](https://rustsec.org/advisories/RUSTSEC-2024-0429.html)
-affects `glib::VariantStrIter` in `glib` 0.15.0 through 0.19. The lockfile
-resolves `glib` 0.18.5 because Tauri 2 still depends on GTK 3 (`gtk` 0.18,
-`webkit2gtk` 2.0). That line is only fixed in `glib` 0.20, which does not
-build against GTK 3, and current stable Tauri has not moved to GTK 4.
-
-`cargo tree -i glib --target x86_64-pc-windows-msvc` prints nothing. The
-Windows installer does not compile or ship `glib`. The Dependabot alert is
-dismissed as not used for that reason, and it should be revisited when a
-stable Tauri release leaves `gtk` 0.18.
+The releases are not signed with a certificate. Compare the hash with
+`SHA256SUMS.txt`.

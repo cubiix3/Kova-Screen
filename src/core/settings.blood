@@ -1,0 +1,180 @@
+/// `settings.json`, compatible with the files Kova Screen 0.1 wrote. Missing keys take the
+/// defaults below and unknown keys are ignored.
+namespace kova.settings
+
+@derive(Copy, Eq, Show, std.Json) pub enum Theme {
+    @std.Json(rename: "dark") Dark,
+    @std.Json(rename: "light") Light,
+    @std.Json(rename: "system") System,
+}
+@derive(Copy, Eq, Show, std.Json) pub enum Format {
+    @std.Json(rename: "png") Png,
+    @std.Json(rename: "jpeg") Jpeg,
+    @std.Json(rename: "webp") Webp,
+}
+@derive(Copy, Eq, Show, std.Json) pub enum Quality {
+    @std.Json(rename: "low") Low,
+    @std.Json(rename: "medium") Medium,
+    @std.Json(rename: "high") High,
+}
+@derive(Copy, Eq, Show, std.Json) pub enum UrlKind {
+    @std.Json(rename: "direct-image") Direct,
+    @std.Json(rename: "page-url") Page,
+}
+
+@derive(Copy, Eq, Show, std.Json) pub enum Language {
+    @std.Json(rename: "system") System,
+    @std.Json(rename: "de") German,
+    @std.Json(rename: "en") English,
+}
+/// What a click on the tray icon opens.
+@derive(Copy, Eq, Show, std.Json) pub enum TrayClick {
+    @std.Json(rename: "history") History,
+    @std.Json(rename: "settings") Settings,
+    @std.Json(rename: "region") Region,
+}
+/// What happens with a finished recording.
+@derive(Copy, Eq, Show, std.Json) pub enum After {
+    @std.Json(rename: "nothing") Nothing,
+    @std.Json(rename: "open") Open,
+    @std.Json(rename: "reveal") Reveal,
+}
+
+@derive(Copy, Eq, std.Json) pub struct General {
+    pub launch_with_windows: bool = false,
+    pub start_minimized: bool = true,
+    pub notifications: bool = true,
+    pub theme: Theme = .Dark,
+    pub language: Language = .System,
+    pub animations: bool = true,
+    /// Off: closing the window ends the program.
+    pub keep_in_tray: bool = true,
+    pub notify_screenshots: bool = true,
+    pub notify_recordings: bool = true,
+    pub notify_uploads: bool = true,
+    pub tray_click: TrayClick = .History,
+    pub remember_page: bool = true,
+}
+@derive(Copy, Eq, std.Json) pub struct Capture {
+    pub format: Format = .Png,
+    pub quality: u32 = 90,
+    pub copy_to_clipboard: bool = true,
+    pub copy_file_to_clipboard: bool = false,
+    pub include_cursor: bool = false,
+    pub delay_ms: u32 = 0,
+    pub play_sound: bool = false,
+}
+@derive(Copy, Eq, std.Json) pub struct Recording {
+    pub mp4_fps: u32 = 30,
+    pub gif_fps: u32 = 15,
+    pub quality: Quality = .Medium,
+    pub include_cursor: bool = true,
+    pub hardware_encoding: bool = false,
+    /// Zero means no limit.
+    pub max_duration_secs: u32 = 1800,
+    pub gif_max_size_mb: u32 = 32,
+    /// Zero keeps the recorded width.
+    pub gif_max_width: u32 = 1280,
+    pub countdown_secs: u32 = 0,
+    /// Without a value GIFs follow `include_cursor`, as they did before both had a switch.
+    pub gif_include_cursor: Option<bool> = .None,
+    pub show_controls: bool = true,
+    pub after: After = .Nothing,
+}
+pub fn Recording.gif_cursor(r: Recording) -> bool { r.gif_include_cursor ?? r.include_cursor }
+@derive(Copy, Eq, std.Json) pub struct Upload {
+    pub enabled: bool = false,
+    pub auto_upload_screenshots: bool = false,
+    pub auto_upload_gifs: bool = false,
+    pub url_kind: UrlKind = .Direct,
+    pub copy_url: bool = true,
+    pub copy_recording_path: bool = false,
+    pub max_upload_mb: u32 = 64,
+}
+@derive(Eq, std.Json) pub struct Storage {
+    pub capture_dir: Option<str> = .None,
+    /// Without a value recordings go to `capture_dir`.
+    pub recording_dir: Option<str> = .None,
+    pub filename_template: str = "KovaScreen_{date}_{time}",
+    /// Zero keeps every entry.
+    pub history_limit: u32 = 500,
+}
+@derive(Eq, std.Json) pub struct Hotkeys {
+    pub region_screenshot: str = "PrintScreen",
+    pub fullscreen_screenshot: str = "Ctrl+PrintScreen",
+    pub window_screenshot: str = "Shift+PrintScreen",
+    pub all_monitors_screenshot: str = "Ctrl+Alt+PrintScreen",
+    pub repeat_last_region: str = "Alt+PrintScreen",
+    pub record_mp4: str = "Ctrl+Shift+R",
+    pub record_gif: str = "Ctrl+Shift+G",
+    pub stop_recording: str = "Ctrl+Shift+S",
+    pub pause_recording: str = "",
+    pub open_history: str = "",
+    pub open_settings: str = "",
+}
+/// Where the window was and what it showed. Width 0 means it has no place yet.
+@derive(Copy, Eq, std.Json) pub struct Place {
+    pub x: i32 = 0, pub y: i32 = 0, pub w: i32 = 0, pub h: i32 = 0, pub maximized: bool = false,
+    pub page: u32 = 2,
+    pub list: bool = false,
+    pub sort: u32 = 1,
+}
+@derive(Eq, std.Json) pub struct Settings {
+    pub version: u32 = 1,
+    pub general: General = General {},
+    pub capture: Capture = Capture {},
+    pub recording: Recording = Recording {},
+    pub upload: Upload = Upload {},
+    pub storage: Storage = Storage {},
+    pub hotkeys: Hotkeys = Hotkeys {},
+    pub window: Place = Place {},
+}
+
+pub fn Settings.default() -> Settings { Settings {} }
+
+/// Parses and clamps. `None` means the text is not a settings file at all.
+pub fn Settings.parse(text: str) -> Option<Settings> {
+    let body = if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text.clone() }
+    let s = try { std.json.decode<Settings>(body)? } catch { std.json.Bad { .. } => return .None }
+    s.normalize()
+    .Some(s)
+}
+
+pub fn Settings.to_text(s: Settings) -> str {
+    let compact = std.json.encode<Settings>(s)
+    std.json.format_pretty(compact) ?? compact
+}
+
+pub fn Settings.normalize(mut s: Settings) {
+    s.version = 1
+    s.capture.quality = bound(s.capture.quality, 1, 100)
+    s.capture.delay_ms = bound(s.capture.delay_ms, 0, 10_000)
+    s.recording.mp4_fps = if s.recording.mp4_fps > 45 { 60 } else { 30 }
+    s.recording.gif_fps = nearest(s.recording.gif_fps, [10, 15, 20, 30])
+    s.recording.max_duration_secs = bound(s.recording.max_duration_secs, 0, 21_600)
+    s.recording.gif_max_size_mb = bound(s.recording.gif_max_size_mb, 1, 512)
+    s.recording.gif_max_width = bound(s.recording.gif_max_width, 0, 8192)
+    s.recording.countdown_secs = bound(s.recording.countdown_secs, 0, 10)
+    s.upload.max_upload_mb = bound(s.upload.max_upload_mb, 1, 1024)
+    s.storage.history_limit = bound(s.storage.history_limit, 0, 100_000)
+    if s.storage.filename_template.trim().is_empty() { s.storage.filename_template = "KovaScreen_{date}_{time}" }
+}
+
+priv fn bound(v: u32, lo: u32, hi: u32) -> u32 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+priv fn nearest(v: u32, choices: [u32]) -> u32 {
+    let best = choices[0]
+    for c in choices {
+        let gap = if c > v { c - v } else { v - c }
+        let old = if best > v { best - v } else { v - best }
+        if gap < old { best = c }
+    }
+    best
+}
+
+/// H.264 target rate for the recorded area.
+pub fn bitrate(w: u32, h: u32, fps: u32, q: Quality) -> u32 {
+    let per_pixel: u64 = match q { .Low => 5, .Medium => 10, .High => 20 }
+    let rate = w.to_u64() * h.to_u64() * fps.to_u64() * per_pixel / 100
+    if rate < 500_000 { 500_000 } else if rate > 80_000_000 { 80_000_000 } else { rate.to_u32() }
+}
