@@ -1,7 +1,7 @@
 /// HTTPS through WinHTTP: certificates, TLS and proxies are handled by Windows.
 namespace kova.http
 
-pub const AGENT: str = "KovaScreen/1.0.0"
+pub const AGENT: str = "KovaScreen/1.0.1"
 priv const MAX_REPLY: u64 = 65_536
 
 shareable extern service Net {

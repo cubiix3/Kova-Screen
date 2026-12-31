@@ -1,6 +1,6 @@
 * text=auto eol=lf
 *.blood text eol=lf
-*.ps1 text eol=lf
+*.ps1 text eol=lf linguist-detectable=false
 *.png binary
 *.ico binary
 package.lock linguist-generated=true merge=binary

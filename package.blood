@@ -1,7 +1,7 @@
 /// Kova Screen: native Windows capture app.
 Package {
     name: "kova"
-    version: "1.0.0"
+    version: "1.0.1"
     src: "src"
     entry: "kova.main"
     toolchain: "0.0.28"

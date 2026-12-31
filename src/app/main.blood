@@ -1,7 +1,7 @@
 /// Start-up, the hidden main window and everything that decides what happens next.
 namespace kova
 
-pub const VERSION: str = "1.0.0"
+pub const VERSION: str = "1.0.1"
 /// The compiler in `scripts/setup.ps1`.
 pub const TOOLCHAIN: str = "0.0.28"
 

@@ -4,6 +4,7 @@ namespace kova.setup
 
 priv const WIDE: i32 = 520
 priv const HIGH: i32 = 226
+priv const COPY: str = "kova-screen-uninstall.exe"
 priv const PAD: i32 = 24
 
 // Buttons. 1 and 2 are what Enter and Esc send.
@@ -47,8 +48,9 @@ pub fn run(args: Vec<str>) -> Option<u8> needs { All, kova.win.Com, std.sys.Fs, 
     let t = Target { dir, name }
     if removing {
         let problem = try { remove(t)?; "" } catch { kova.Fault { text } => text }
-        if silent { return .Some(if problem.is_empty() { 0 } else { 1 }) }
-        return .Some(window(t.clone(), .None, [], .Tell { title: if problem.is_empty() { kova.t("Kova Screen ist entfernt", "Kova Screen is removed") } else { kova.t("Entfernen nicht möglich", "Removal failed") }, body: problem }))
+        let code: u8 = if silent { if problem.is_empty() { 0 } else { 1 } } else { window(t.clone(), .None, [], .Tell { title: if problem.is_empty() { kova.t("Kova Screen ist entfernt", "Kova Screen is removed") } else { kova.t("Entfernen nicht möglich", "Removal failed") }, body: problem }) }
+        if kova.history.file_name(me) == COPY { delete_after_exit(me) }
+        return .Some(code)
     }
     let all = std.sys.Fs.read(me) catch { std.sys.IoError { .. } => [] }
     let .Some(p) = unpack(all) else {
@@ -61,10 +63,20 @@ pub fn run(args: Vec<str>) -> Option<u8> needs { All, kova.win.Com, std.sys.Fs, 
 }
 
 priv fn hand_over(me: str, t: Target, silent: bool) -> bool needs { Os, std.sys.Fs, std.sys.Env } {
-    let copy_path = "${std.sys.Env.var("TEMP") ?? t.dir}\\kova-screen-uninstall.exe"
+    let copy_path = "${std.sys.Env.var("TEMP") ?? t.dir}\\$COPY"
     let ok = try { std.sys.Fs.write_atomic(copy_path, std.sys.Fs.read(me)?)?; true } catch { std.sys.IoError { .. } => false }
     let args = "--uninstall \"/D=${t.dir}\" \"/N=${t.name}\"${if silent { " /S" } else { "" }}"
     ok && kova.shell.Sh.execute(0, kova.win.wide("open"), kova.win.wide(copy_path), kova.win.wide(args), 0, 1) > 32
+}
+
+/// The copy cannot delete itself while it runs, so a hidden command retries for up to ten seconds.
+priv fn delete_after_exit(path: str) needs { Os, std.sys.Env } {
+    let system = "${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}\\System32"
+    let args = "/d /c for /l %i in (1,1,10) do @if exist \"$path\" (ping -n 2 127.0.0.1 >nul & del /q \"$path\")"
+    // Started in the system folder, so that cmd finds the ping of Windows.
+    let dir = text_block(system)
+    let _ = kova.shell.Sh.execute(0, kova.win.wide("open"), kova.win.wide("$system\\cmd.exe"), kova.win.wide(args), dir, 0)
+    kova.win.release(dir)
 }
 
 /// Shows the window until it is closed and returns the exit code.
