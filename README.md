@@ -156,10 +156,6 @@ setting off when it registers the key, so the key reaches Kova Screen instead.
 
 ## Install
 
-> [!NOTE]
-> This page describes version 1.0.0, which is not released yet. The latest release is still 0.1.4.
-> To use 1.0.0 now, [build it from source](#build-from-source).
-
 1. Download `Kova-Screen_<version>_x64-setup.exe` from the
    [latest release](https://github.com/cubiix3/Kova-Screen/releases/latest).
 2. Run it. It installs per user, so no administrator rights are needed.
